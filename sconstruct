@@ -55,9 +55,11 @@ def md2html(source, dest):
 			'<meta name="viewport" content="width=device-width, initial-scale=1.0">',
 			'<link rel="stylesheet" type="text/css" href="../style.css" media="screen">',
 			f"<title>{title}</title>",
-			"</head>\n<body>",
+			# The main landmark lets NVDA's D key and the Elements List jump
+			# straight to the documentation body.
+			"</head>\n<body>\n<main>",
 			htmlText,
-			"</body>\n</html>",
+			"</main>\n</body>\n</html>",
 		]
 	)
 	with codecs.open(dest, "w", "utf-8") as f:
@@ -168,8 +170,14 @@ def createAddonBundleFromPath(path, dest):
 	with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
 		# FIXME: the include/exclude feature may or may not be useful. Also python files can be pre-compiled.
 		for dir, dirnames, filenames in os.walk(basedir):
+			# Never ship compiled bytecode. A stale .pyc left behind by a local
+			# import shadows the source NVDA is meant to load, and it is built
+			# for whichever Python happened to be on the build machine.
+			dirnames[:] = [d for d in dirnames if d != "__pycache__"]
 			relativePath = os.path.relpath(dir, basedir)
 			for filename in filenames:
+				if filename.endswith((".pyc", ".pyo")):
+					continue
 				pathInBundle = os.path.join(relativePath, filename)
 				absPath = os.path.join(dir, filename)
 				if pathInBundle not in buildVars.excludedFiles:

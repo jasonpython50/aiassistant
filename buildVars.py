@@ -17,82 +17,86 @@ def _(arg):
 addon_info = {
 	# add-on Name/identifier, internal for NVDA
 	"addon_name": "GeniusAssistant",
-	# Add-on summary/title, usually the user visible name of the add-on
-	# Translators: Summary/title for this add-on
-	# to be shown on installation and add-on information found in add-on store
-	"addon_summary": _("Genius ai assistant"),
+	# Add-on summary, usually the user visible name of the addon.
+	# Translators: Summary for this add-on
+	# to be shown on installation and add-on information found in Add-ons Manager.
+	"addon_summary": _("Genius AI Assistant"),
 	# Add-on description
-	# Translators: Long description to be shown for this add-on on add-on information from add-on store
-	"addon_description": _("""Adds response capability to anything."""),
+	# Translators: Long description to be shown for this add-on on add-on information from add-ons manager
+	"addon_description": _(
+		"""Send the text you have selected to OpenAI, Anthropic, xAI, Google or Cohere,
+then have the answer read aloud, shown in a window, or copied straight to the clipboard.
+Supports custom instructions and prompt templates."""
+	),
 	# version
-	"addon_version": "25.0.0",
+	"addon_version": "26.0.0",
 	# Author(s)
 	"addon_author": "Emmanuel Asamoah <emmanuelasamoah179@gmail.com>",
 	# URL for the add-on documentation support
-	"addon_url": None,
+	"addon_url": "https://github.com/jasonpython50/aiassistant",
 	# URL for the add-on repository where the source code can be found
 	"addon_sourceURL": "https://github.com/jasonpython50/aiassistant",
 	# Documentation file name
 	"addon_docFileName": "readme.html",
-	# Minimum NVDA version supported (e.g. "2019.3.0", minor version is optional)
+	# Minimum NVDA version supported (e.g. "2018.3.0", minor version is optional)
 	"addon_minimumNVDAVersion": "2024.4.1",
-	# Last NVDA version supported/tested (e.g. "2024.4.1", ideally more recent than minimum version)
-	"addon_lastTestedNVDAVersion": "2024.4.2",
+	# Last NVDA version supported/tested
+	# (e.g. "2018.4.0", ideally more recent than minimum version)
+	"addon_lastTestedNVDAVersion": "2026.2",
 	# Add-on update channel (default is None, denoting stable releases,
 	# and for development releases, use "dev".)
 	# Do not change unless you know what you are doing!
 	"addon_updateChannel": None,
 	# Add-on license such as GPL 2
-	"addon_license": None,
+	"addon_license": "GPL 2",
 	# URL for the license document the ad-on is licensed under
-	"addon_licenseURL": None,
+	"addon_licenseURL": "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html",
 }
 
 # Define the python files that are the sources of your add-on.
-# You can either list every file (using ""/") as a path separator,
+# You can either list every file (using ""/"" as a path separator),
 # or use glob expressions.
 # For example to include all files with a ".py" extension from the "globalPlugins" dir of your add-on
 # the list can be written as follows:
-# pythonSources = ["addon/globalPlugins/*.py"]
+# pythonSources = [os.path.join("addon", "globalPlugins", "*.py")]
 # For more information on SCons Glob expressions please take a look at:
 # https://scons.org/doc/production/HTML/scons-user/apd.html
-pythonSources = []
+pythonSources = ["addon/globalPlugins/*.py"]
 
 # Files that contain strings for translation. Usually your python sources
 i18nSources = pythonSources + ["buildVars.py"]
 
-# Files that will be ignored when building the nvda-addon file
-# Paths are relative to the addon directory, not to the root directory of your addon sources.
+# Files that will be ignored and not be included in your add-on
+# Paths are relative to your addon directory and must be included in that directory
 excludedFiles = []
 
 # Base language for the NVDA add-on
 # If your add-on is written in a language other than english, modify this variable.
 # For example, set baseLanguage to "es" if your add-on is primarily written in spanish.
-# You must also edit .gitignore file to specify base language files to be ignored.
 baseLanguage = "en"
 
 # Markdown extensions for add-on documentation
 # Most add-ons do not require additional Markdown extensions.
-# If you need to add support for markup such as tables, fill out the below list.
-# Extensions string must be of the form "markdown.extensions.extensionName"
-# e.g. "markdown.extensions.tables" to add tables.
-markdownExtensions = []
+# If you need to add support for tables or other advanced formatting, add the extensions here.
+# Refer to the Python Markdown documentation for what is supported:
+# https://python-markdown.github.io/extensions/
+# "tables" is required by the keyboard command tables in readme.md.
+markdownExtensions = ["markdown.extensions.tables"]
 
 # Custom braille translation tables
-# If your add-on includes custom braille tables (most will not), fill out this dictionary.
-# Each key is a dictionary named according to braille table file name,
-# with keys inside recording the following attributes:
-# displayName (name of the table shown to users and translatable),
-# contracted (contracted (True) or uncontracted (False) braille code),
-# output (shown in output table list),
-# input (shown in input table list).
+# If your add-on provides libLouis braille tables, list them here by adding entries for each table.
+# Each entry should be a dictionary with the following keys:
+# fileName: the file name of the table
+# displayName: the localized name of the table, presented to users
+# contracted: bool, True if the table is contracted, False if uncontracted
+# output: bool, True if the table can be used for output, False otherwise
+# input: bool, True if the table can be used for input, False otherwise
 brailleTables = {}
 
 # Custom speech symbol dictionaries
-# Symbol dictionary files reside in the locale folder, e.g. `locale\en`, and are named `symbols-<name>.dic`.
-# If your add-on includes custom speech symbol dictionaries (most will not), fill out this dictionary.
-# Each key is the name of the dictionary,
-# with keys inside recording the following attributes:
-# displayName (name of the speech dictionary  shown to users and translatable),
-# mandatory (True when always enabled, False when not.
+# If your add-on includes speech symbol dictionaries, list them here by adding entries for each dictionary.
+# Each entry should be a dictionary with the following keys:
+# fileName: the file name of the dictionary
+# displayName: the localized name of the dictionary, presented to users
+# mandatory: bool, True if the dictionary is mandatory, False otherwise
 symbolDictionaries = {}
