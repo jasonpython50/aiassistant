@@ -7,11 +7,11 @@ Genius AI Assistant lets you send the text you have selected to a large language
 ## Features
 
 - Support for five AI providers:
-    - OpenAI, including the GPT-5.1 and GPT-5 families, GPT-4.1, GPT-4o and the o-series reasoning models
+    - OpenAI, including GPT-5.6 Sol, Terra and Luna, plus GPT-5.5 and GPT-5.4
     - Anthropic, including Claude Opus 5, Claude Fable 5.1, Claude Sonnet 5 and Claude Haiku 4.5
-    - xAI, including Grok 4, Grok 4 Fast and Grok 3
-    - Google, including the Gemini 2.5 family
-    - Cohere, including Command A and Command R
+    - xAI, including Grok 4.6, Grok 4.5 and Grok 4.3
+    - Google, including Gemini 3.8 Flash and Gemini 3.1 Pro
+    - Cohere, including Command A Plus and Command A
 - Your own custom instructions, sent with every request
 - Your own prompt template, so one keystroke can always translate, summarise or proofread
 - A copy only command that never opens a window
@@ -68,7 +68,7 @@ Access the add-on settings through the NVDA menu, then Preferences, then Setting
 
 - **Maximum response length.** The token budget for the answer. Reasoning models are given at least 4096 tokens whatever you set here, because their hidden reasoning is paid for out of the same budget.
 - **Creativity.** The sampling temperature, from 0 to 100. Newer reasoning models on OpenAI and Anthropic do not accept a temperature, and the add-on omits it for those automatically.
-- **Reasoning effort.** How hard reasoning models think before answering. Low is the default and gives the fastest replies, which is usually what you want from a screen reader command.
+- **Reasoning effort.** How hard reasoning models think before answering. Low is the default and gives the fastest replies, which is usually what you want from a screen reader command. Providers support different levels, so a level a model does not accept is stepped down to the nearest one it does rather than failing the request.
 - **Request timeout.** How long to wait before giving up, in seconds.
 
 ### Behaviour
@@ -117,7 +117,9 @@ You will need a key from each provider you want to use:
 
 - Fixed a syntax error that stopped the add-on from loading at all. The previous release was truncated part way through the code that reads a response aloud.
 - Added xAI (Grok) as a fifth provider.
-- Refreshed every model list: GPT-5.1, GPT-5, GPT-4.1, o3 and o4-mini; Claude Opus 5, Fable 5.1, Opus 4.8, Sonnet 5, Sonnet 4.6 and Haiku 4.5; Grok 4 and Grok 3; Gemini 2.5.
+- Refreshed every model list against each provider's current documentation: GPT-5.6 Sol, Terra and Luna, GPT-5.5 and GPT-5.4; Claude Opus 5, Fable 5.1, Opus 4.8, Sonnet 5, Sonnet 4.6 and Haiku 4.5; Grok 4.6, 4.5 and 4.3; Gemini 3.8 Flash and 3.1 Pro; Command A Plus.
+- Removed every model that has since been retired or scheduled for shutdown, including the GPT-5.1 line, GPT-5, o3, o4-mini, the GPT-4.1 line, Grok 4 and Grok 3, and Gemini 2.x.
+- Reasoning effort now offers extra high, and is stepped down automatically for models that accept fewer levels.
 - Added custom instructions and a prompt template.
 - Added Control+Shift+L, which sends the selection and copies the answer to the clipboard without showing anything.
 - Added a command to copy the most recent answer again, and a command to open the settings.

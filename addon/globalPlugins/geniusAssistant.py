@@ -75,7 +75,7 @@ CONFIG_SPEC = {
 	"promptTemplate": 'string(default="")',
 	"maxTokens": "integer(default=2048, min=64, max=32000)",
 	"temperature": "float(default=0.7, min=0.0, max=1.0)",
-	"reasoningEffort": 'option("low", "medium", "high", default="low")',
+	"reasoningEffort": 'option("low", "medium", "high", "xhigh", default="low")',
 	"requestTimeout": "integer(default=60, min=10, max=300)",
 	"read_response": "boolean(default=True)",
 	"cleanMarkdown": "boolean(default=True)",
@@ -85,7 +85,20 @@ CONFIG_SPEC = {
 }
 
 #: Reasoning effort values offered in the settings panel, in ascending order.
-EFFORT_LEVELS = ("low", "medium", "high")
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh")
+
+#: Every effort value any provider understands, weakest first. Used to step a
+#: request down to the strongest level the chosen model actually accepts.
+EFFORT_LADDER = ("none", "low", "medium", "high", "xhigh", "max")
+
+#: What the GPT-5.6 family accepts.
+_OPENAI_FULL_EFFORT = ("none", "low", "medium", "high", "xhigh", "max")
+#: What the GPT-5.5 and GPT-5.4 families accept.
+_OPENAI_BASIC_EFFORT = ("low", "medium", "high")
+#: What current Claude models accept.
+_ANTHROPIC_EFFORT = ("low", "medium", "high", "xhigh", "max")
+#: What current Grok models accept.
+_XAI_EFFORT = ("low", "medium", "high", "xhigh")
 
 
 class AiAssistantError(Exception):
@@ -98,6 +111,7 @@ def _model(
 	tokenParam: str = "max_tokens",
 	temperature: bool = True,
 	effort: Optional[str] = None,
+	effortValues: tuple = (),
 	minTokens: int = 0,
 ) -> Dict[str, Any]:
 	"""Describe one model together with the request quirks it needs.
@@ -106,6 +120,8 @@ def _model(
 	:param temperature: ``False`` for models that reject a sampling temperature.
 	:param effort: ``"openai"``, ``"anthropic"`` or ``None`` when the model has
 		no reasoning effort control.
+	:param effortValues: The effort levels this model accepts. Anything the user
+		asks for outside this set is stepped down rather than sent and rejected.
 	:param minTokens: Floor applied to the configured output budget, so hidden
 		reasoning tokens cannot swallow the whole allowance.
 	"""
@@ -115,8 +131,29 @@ def _model(
 		"tokenParam": tokenParam,
 		"temperature": temperature,
 		"effort": effort,
+		"effortValues": tuple(effortValues),
 		"minTokens": minTokens,
 	}
+
+
+def resolveEffort(modelInfo: Dict[str, Any], requested: str) -> Optional[str]:
+	"""Return the effort to send, stepped down to what this model accepts.
+
+	Providers moved at different speeds: the GPT-5.6 family understands six
+	levels, older OpenAI models understand three. Sending a level a model does
+	not know is a hard request error, so pick the strongest one it does know
+	without exceeding what the user asked for.
+	"""
+	allowed = modelInfo.get("effortValues") or ()
+	if not allowed:
+		return None
+	if requested in allowed:
+		return requested
+	wanted = EFFORT_LADDER.index(requested) if requested in EFFORT_LADDER else EFFORT_LADDER.index("high")
+	atOrBelow = [value for value in allowed if EFFORT_LADDER.index(value) <= wanted]
+	if atOrBelow:
+		return max(atOrBelow, key=EFFORT_LADDER.index)
+	return min(allowed, key=EFFORT_LADDER.index)
 
 
 # Reasoning models on OpenAI, Anthropic and xAI spend part of the output budget
@@ -130,65 +167,79 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 		"keyLabel": _("Open&AI API key:"),
 		"models": [
 			_model(
-				"gpt-5.1",
-				_("OpenAI's flagship model. Strongest reasoning and writing quality."),
+				"gpt-5.6-sol",
+				_("GPT-5.6 Sol. OpenAI's flagship. The deepest reasoning, and the slowest."),
 				tokenParam="max_completion_tokens",
 				temperature=False,
 				effort="openai",
+				effortValues=_OPENAI_FULL_EFFORT,
 				minTokens=_REASONING_FLOOR,
 			),
 			_model(
-				"gpt-5.1-mini",
-				_("A faster and cheaper GPT-5.1 that still reasons well."),
+				"gpt-5.6-terra",
+				_("GPT-5.6 Terra. The balanced tier, and the best choice for most work."),
 				tokenParam="max_completion_tokens",
 				temperature=False,
 				effort="openai",
+				effortValues=_OPENAI_FULL_EFFORT,
 				minTokens=_REASONING_FLOOR,
 			),
 			_model(
-				"gpt-5",
-				_("The previous flagship GPT-5 model."),
+				"gpt-5.6-luna",
+				_("GPT-5.6 Luna. The fastest and cheapest tier, for short everyday questions."),
 				tokenParam="max_completion_tokens",
 				temperature=False,
 				effort="openai",
+				effortValues=_OPENAI_FULL_EFFORT,
 				minTokens=_REASONING_FLOOR,
 			),
 			_model(
-				"gpt-5-mini",
-				_("A balanced GPT-5 for everyday questions."),
+				"gpt-5.5",
+				_("GPT-5.5. The previous generation flagship."),
 				tokenParam="max_completion_tokens",
 				temperature=False,
 				effort="openai",
+				effortValues=_OPENAI_BASIC_EFFORT,
 				minTokens=_REASONING_FLOOR,
 			),
 			_model(
-				"gpt-5-nano",
-				_("The quickest and cheapest GPT-5, for short tasks."),
+				"gpt-5.5-pro",
+				_("GPT-5.5 Pro. Slower and more precise than GPT-5.5."),
 				tokenParam="max_completion_tokens",
 				temperature=False,
 				effort="openai",
-				minTokens=_REASONING_FLOOR,
-			),
-			_model("gpt-4.1", _("A large non reasoning model with a very long context window.")),
-			_model("gpt-4.1-mini", _("A smaller GPT-4.1 that answers quickly.")),
-			_model("gpt-4o", _("The multimodal GPT-4o model.")),
-			_model("gpt-4o-mini", _("A compact and inexpensive GPT-4o.")),
-			_model(
-				"o4-mini",
-				_("A small dedicated reasoning model for maths and logic."),
-				tokenParam="max_completion_tokens",
-				temperature=False,
-				effort="openai",
+				effortValues=_OPENAI_BASIC_EFFORT,
 				minTokens=_REASONING_FLOOR,
 			),
 			_model(
-				"o3",
-				_("A dedicated reasoning model for hard multi step problems."),
+				"gpt-5.4",
+				_("GPT-5.4. An older and more affordable reasoning model."),
 				tokenParam="max_completion_tokens",
 				temperature=False,
 				effort="openai",
+				effortValues=_OPENAI_BASIC_EFFORT,
 				minTokens=_REASONING_FLOOR,
 			),
+			_model(
+				"gpt-5.4-mini",
+				_("GPT-5.4 mini. A small reasoning model."),
+				tokenParam="max_completion_tokens",
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_BASIC_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gpt-5.4-nano",
+				_("GPT-5.4 nano. The cheapest option, for simple high volume tasks."),
+				tokenParam="max_completion_tokens",
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_BASIC_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model("gpt-4o", _("GPT-4o. An older model that does not reason, and accepts a temperature.")),
+			_model("gpt-4o-mini", _("GPT-4o mini. A compact and inexpensive GPT-4o.")),
 		],
 	},
 	"anthropic": {
@@ -201,6 +252,7 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 				_("Claude Opus 5. The recommended Claude for most work."),
 				temperature=False,
 				effort="anthropic",
+				effortValues=_ANTHROPIC_EFFORT,
 				minTokens=_REASONING_FLOOR,
 			),
 			_model(
@@ -208,6 +260,7 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 				_("Claude Fable 5.1. The most capable Claude, and the slowest."),
 				temperature=False,
 				effort="anthropic",
+				effortValues=_ANTHROPIC_EFFORT,
 				minTokens=_REASONING_FLOOR,
 			),
 			_model(
@@ -215,6 +268,7 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 				_("Claude Opus 4.8. The previous Opus generation."),
 				temperature=False,
 				effort="anthropic",
+				effortValues=_ANTHROPIC_EFFORT,
 				minTokens=_REASONING_FLOOR,
 			),
 			_model(
@@ -222,6 +276,7 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 				_("Claude Sonnet 5. A good balance of speed, cost and quality."),
 				temperature=False,
 				effort="anthropic",
+				effortValues=_ANTHROPIC_EFFORT,
 				minTokens=_REASONING_FLOOR,
 			),
 			_model("claude-sonnet-4-6", _("Claude Sonnet 4.6. Fast, and accepts a temperature.")),
@@ -233,16 +288,28 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 		"keyOption": "xaiApiKey",
 		"keyLabel": _("&xAI API key:"),
 		"models": [
-			_model("grok-4", _("The flagship Grok 4 reasoning model."), minTokens=_REASONING_FLOOR),
 			_model(
-				"grok-4-fast-reasoning",
-				_("Grok 4 Fast with reasoning enabled. Much quicker than Grok 4."),
+				"grok-4.6",
+				_("Grok 4.6. The current flagship, for coding and knowledge work."),
+				effort="openai",
+				effortValues=_XAI_EFFORT,
 				minTokens=_REASONING_FLOOR,
 			),
-			_model("grok-4-fast-non-reasoning", _("Grok 4 Fast without reasoning. The quickest Grok.")),
-			_model("grok-3", _("The previous generation Grok 3.")),
-			_model("grok-3-mini", _("A small Grok 3 with an adjustable reasoning effort."), effort="openai"),
-			_model("grok-code-fast-1", _("A Grok tuned for reading and writing code.")),
+			_model(
+				"grok-4.5",
+				_("Grok 4.5. The recommended Grok for general chat and coding."),
+				effort="openai",
+				effortValues=_XAI_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"grok-4.3",
+				_("Grok 4.3. An older and quicker Grok."),
+				effort="openai",
+				effortValues=_XAI_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model("grok-build-0.1", _("A Grok tuned for reading and writing code.")),
 		],
 	},
 	"gemini": {
@@ -250,14 +317,15 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 		"keyOption": "geminiApiKey",
 		"keyLabel": _("Google &Gemini API key:"),
 		"models": [
+			_model("gemini-3.8-flash", _("The newest Gemini. Fast, and strong on most tasks.")),
+			_model("gemini-3.7-flash", _("The previous Gemini Flash release.")),
+			_model("gemini-3.6-flash", _("An older Gemini Flash release.")),
+			_model("gemini-3.5-flash-lite", _("The cheapest and fastest Gemini.")),
 			_model(
-				"gemini-2.5-pro",
-				_("Google's most capable Gemini, for complex reasoning."),
+				"gemini-3.1-pro-preview",
+				_("Gemini Pro preview. The most capable Gemini, for complex reasoning."),
 				minTokens=_REASONING_FLOOR,
 			),
-			_model("gemini-2.5-flash", _("A fast Gemini that still handles most tasks well.")),
-			_model("gemini-2.5-flash-lite", _("The cheapest and fastest Gemini 2.5.")),
-			_model("gemini-2.0-flash", _("The previous generation fast Gemini.")),
 		],
 	},
 	"cohere": {
@@ -265,7 +333,8 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 		"keyOption": "cohereApiKey",
 		"keyLabel": _("&Cohere API key:"),
 		"models": [
-			_model("command-a-03-2025", _("Cohere's flagship Command A model.")),
+			_model("command-a-plus-05-2026", _("Command A Plus. Cohere's most capable Command model.")),
+			_model("command-a-03-2025", _("Command A. The previous flagship, and still fast.")),
 			_model("command-r-plus-08-2024", _("Command R Plus, tuned for retrieval and reasoning.")),
 			_model("command-r-08-2024", _("A smaller and faster Command R.")),
 		],
@@ -475,7 +544,9 @@ def callOpenAiCompatible(
 	if modelInfo["temperature"]:
 		payload["temperature"] = settings["temperature"]
 	if modelInfo["effort"] == "openai":
-		payload["reasoning_effort"] = settings["reasoningEffort"]
+		effort = resolveEffort(modelInfo, settings["reasoningEffort"])
+		if effort:
+			payload["reasoning_effort"] = effort
 	response = postJson(
 		url,
 		{"Authorization": "Bearer {0}".format(apiKey)},
@@ -529,7 +600,9 @@ def callAnthropic(
 	if modelInfo["effort"] == "anthropic":
 		# Current Claude models reason by default. Effort keeps that affordable
 		# and, more importantly for a screen reader, keeps the wait short.
-		payload["output_config"] = {"effort": settings["reasoningEffort"]}
+		effort = resolveEffort(modelInfo, settings["reasoningEffort"])
+		if effort:
+			payload["output_config"] = {"effort": effort}
 	response = postJson(
 		"https://api.anthropic.com/v1/messages",
 		{"x-api-key": apiKey, "anthropic-version": "2023-06-01"},
@@ -897,10 +970,12 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			choices=[
 				# Translators: The quickest reasoning setting.
 				_("Low, fastest replies"),
-				# Translators: The middle reasoning setting.
+				# Translators: The second reasoning setting.
 				_("Medium"),
+				# Translators: The third reasoning setting.
+				_("High"),
 				# Translators: The most thorough reasoning setting.
-				_("High, slowest and most thorough"),
+				_("Extra high, slowest and most thorough"),
 			],
 		)
 		currentEffort = conf["reasoningEffort"]
