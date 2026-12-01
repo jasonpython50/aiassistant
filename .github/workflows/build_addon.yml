@@ -57,6 +57,11 @@ jobs:
     - uses: actions/checkout@v4
     - name: download releases files
       uses: actions/download-artifact@v5
+      with:
+        # Naming the artifact and its path keeps the layout fixed across
+        # download-artifact versions, which changed where files land.
+        name: packaged_addon
+        path: packaged_addon
     - name: Display structure of downloaded files
       run: ls -R
     - name: Calculate sha256
