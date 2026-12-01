@@ -24,12 +24,12 @@ addon_info = {
 	# Add-on description
 	# Translators: Long description to be shown for this add-on on add-on information from add-ons manager
 	"addon_description": _(
-		"""Send the text you have selected to OpenAI, Anthropic, xAI, Google or Cohere,
+		"""Send the text you have selected to OpenAI, Anthropic, xAI, Google, Cohere or OpenRouter,
 then have the answer read aloud, shown in a window, or copied straight to the clipboard.
-Supports custom instructions and prompt templates."""
+Supports follow-up questions, custom instructions and prompt templates."""
 	),
 	# version
-	"addon_version": "26.0.0",
+	"addon_version": "27.0.0",
 	# Author(s)
 	"addon_author": "Emmanuel Asamoah <emmanuelasamoah179@gmail.com>",
 	# URL for the add-on documentation support

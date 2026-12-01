@@ -6,17 +6,22 @@ Genius AI Assistant lets you send the text you have selected to a large language
 
 ## Features
 
-- Support for five AI providers:
+- Support for six AI services:
     - OpenAI, including GPT-5.6 Sol, Terra and Luna, plus GPT-5.5 and GPT-5.4
     - Anthropic, including Claude Opus 5, Claude Fable 5.1, Claude Sonnet 5 and Claude Haiku 4.5
     - xAI, including Grok 4.6, Grok 4.5 and Grok 4.3
     - Google, including Gemini 3.8 Flash and Gemini 3.1 Pro
     - Cohere, including Command A Plus and Command A
+    - OpenRouter, which reaches several hundred models from many companies with a single key, including brand new ones on the day they are released
 - Your own custom instructions, sent with every request
 - Your own prompt template, so one keystroke can always translate, summarise or proofread
 - A copy only command that never opens a window
 - A model name field, so you can use a model released after this add-on was built
 - Answers shown in a window you can read with the caret, or spoken, or both
+- Follow-up questions in the answer window, which remember the conversation so far
+- A command to type a question about the selected text
+- Progress beeps while you wait, and a command to cancel a slow request
+- Every setting explains itself when it gets focus
 - Adjustable response length, creativity, reasoning effort and request timeout
 
 ## Installation
@@ -31,12 +36,14 @@ Genius AI Assistant lets you send the text you have selected to a large language
 | --- | --- |
 | Send the selected text and show the answer in a window | Control+Shift+K |
 | Send the selected text and copy the answer to the clipboard, showing nothing | Control+Shift+L |
+| Type a question about the selected text, then show the answer | Not assigned |
+| Cancel the request in progress | Not assigned |
 | Copy the most recent answer to the clipboard again | Not assigned |
 | Open the AI Assistant settings | Not assigned |
 
-The last two commands have no keystroke of their own. Assign one in the NVDA menu, then Preferences, then Input gestures, under the AI Assistant category.
+The last four commands have no keystroke of their own. Assign one in the NVDA menu, then Preferences, then Input gestures, under the AI Assistant category.
 
-Inside the answer window, Control+C copies the answer, and Escape closes the window.
+Inside the answer window, Control+C in the answer copies it, and Escape closes the window from any control. To ask a follow-up question, press Alt+F or Tab to the follow-up field, type the question and press Enter. The model sees the whole conversation so far. The follow-up and its answer are added below the earlier answer, and the caret is placed at the start of the new answer.
 
 ## Usage
 
@@ -52,12 +59,19 @@ If nothing is selected, the add-on uses the text on the clipboard instead. Turn 
 
 Access the add-on settings through the NVDA menu, then Preferences, then Settings, then AI Assistant.
 
+Each setting has a short explanation that NVDA reads after the setting's name when it gets focus. If you do not hear them, turn on Report object descriptions in NVDA's Object presentation settings. The Explain these settings button at the end of the panel shows every explanation in one window.
+
 ### Choosing a service and model
 
 - **AI service.** Which provider to use. Each provider has its own key field, and all of the key fields are always visible, so you can store keys for several providers and switch between them freely.
-- **Model.** The models offered by the chosen service, best first.
+- **Model.** The models offered by the chosen service, best first. Each service remembers its own model and custom model name, so switching service and back loses neither.
 - **Model description.** A read only field describing the model currently chosen.
-- **Custom model name.** Type a model name here to use it instead of the one chosen above. This lets you use a model released after this version of the add-on, without waiting for an update. Leave it empty to use the model list.
+- **Custom model name.** Type a model name here to use it instead of the one chosen above. This lets you use a model released after this version of the add-on, without waiting for an update. Leave it empty to use the model list. It applies only to the service it was typed for.
+- **Fetch the full model list from OpenRouter.** Only available when OpenRouter is chosen. Downloads OpenRouter's current catalogue of several hundred models and adds them to the model list, after the recommended ones, in alphabetical order. Each model's description then gives its price, whether it reasons, and how much text it can read. No key is needed, and nothing about you is sent.
+
+### Using OpenRouter
+
+OpenRouter is one account that relays your request to the company that makes the model you choose. It is the easiest way to try a model the day it comes out, because OpenRouter handles the differences between companies, such as which settings each model accepts. Model names take the form company/model, for example `anthropic/claude-opus-5.5` or `google/gemini-3.8-flash`. Choose `openrouter/auto` to let OpenRouter pick a model for each request, or `openrouter/free` to use whichever free model is available. If you get a message about no endpoints matching your data policy, check the privacy settings in your OpenRouter account, which can rule out some providers.
 
 ### Custom prompts
 
@@ -78,6 +92,7 @@ Access the add-on settings through the NVDA menu, then Preferences, then Setting
 - **Remove markdown formatting from the copied response as well.** Off by default, so pasted text keeps its formatting.
 - **Use the clipboard when no text is selected.**
 - **Also read the response aloud when copying with Control+Shift+L.** Off by default, since the point of that command is to stay quiet.
+- **Beep while waiting for an answer.** A short, quiet beep every two seconds while a request runs, so you know it has not stalled. On by default.
 
 ## API keys
 
@@ -88,6 +103,7 @@ You will need a key from each provider you want to use:
 - [Get an xAI API key](https://console.x.ai/)
 - [Get a Google Gemini API key](https://aistudio.google.com/apikey)
 - [Get a Cohere API key](https://dashboard.cohere.com/api-keys)
+- [Get an OpenRouter API key](https://openrouter.ai/settings/keys)
 
 ## Requirements
 
@@ -98,7 +114,8 @@ You will need a key from each provider you want to use:
 ## Privacy and security
 
 - Your API keys are stored in NVDA's own configuration on this computer, and the key fields are masked.
-- The text you select is sent only to the provider you have chosen, and only when you press one of the commands.
+- The text you select is sent only to the provider you have chosen, and only when you press one of the commands. With OpenRouter, it is passed on to the company that makes the chosen model.
+- Fetching the OpenRouter model list sends no key and no text.
 - The add-on keeps the most recent answer in memory so you can copy it again. Nothing is written to disk.
 - The Google key is sent in a request header rather than in the address, so it cannot end up in the NVDA log.
 
@@ -107,11 +124,28 @@ You will need a key from each provider you want to use:
 - **"The API key was rejected."** The key is wrong, expired, or belongs to a different provider than the one selected.
 - **"The model was not found."** The chosen model is not available to your account, or the custom model name has a typo.
 - **"Rate limit or quota reached."** Wait a moment, or check that your account still has credit.
+- **"Your account does not have enough credit."** Add credit with the provider. On OpenRouter, lowering the maximum response length can also help, because OpenRouter checks that you could pay for the longest possible answer.
 - **"The request timed out."** Raise the request timeout in settings, or select less text.
 - **"The answer was cut off before any text was produced."** A reasoning model spent the whole budget thinking. Raise the maximum response length, or lower the reasoning effort.
 - **Nothing happens.** Check the NVDA log, in the NVDA menu under Tools, for entries beginning "AI Assistant".
 
 ## Changes
+
+### Version 27.0.0
+
+- Added OpenRouter as a sixth service, with a recommended list of models and a button that loads OpenRouter's full catalogue of several hundred models, each with its price and abilities. A model chosen from the full list keeps its correct request settings in later sessions.
+- Added follow-up questions to the answer window. The model sees the whole conversation.
+- Added a command to type a question about the selected text, and a command to cancel a slow request. Neither has a keystroke until you assign one.
+- Added a quiet progress beep while waiting for an answer, which can be turned off.
+- Every setting now has a plain language explanation, read by NVDA when the setting gets focus, and an Explain these settings button lists them all.
+- Each service now remembers its own model and custom model name. Previously, a custom model name typed for one service was also sent to every other service, which failed.
+- Gemini models now get a thinking level from the reasoning effort setting, and the same minimum response length as other reasoning models. Every current Gemini model thinks before answering, so short budgets could come back empty, and the default thinking level was slow.
+- Gemini thought summaries are no longer mistaken for the answer.
+- Escape now closes the answer window from any control, not only from the answer itself.
+- Error messages now include the service's own explanation where it helps, such as which provider failed behind OpenRouter. A new message covers running out of credit.
+- Errors reported inside an otherwise successful reply are now spoken, rather than reported as an empty answer.
+- Markdown tables are read as comma separated cells, rather than with every border read as "bar".
+- When a model does not accept the chosen reasoning effort, it is no longer stepped down to switching reasoning off entirely.
 
 ### Version 26.0.0
 
