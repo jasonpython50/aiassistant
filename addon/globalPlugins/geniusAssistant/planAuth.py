@@ -1071,8 +1071,87 @@ def callChatGptResponses(
 		raise PlanAuthError("Could not reach ChatGPT. {0}".format(getattr(e, "reason", e)))
 
 
-def fetchChatGptOAuthModels(tokenPath: str, timeout: int = 30) -> List[str]:
-	"""Fetch the model IDs available to the signed-in ChatGPT account."""
+def parseChatGptModelsPayload(parsed: Any) -> List[Dict[str, Any]]:
+	"""Parse OpenAI's ``/v1/models`` or Codex ``models_cache.json`` payload.
+
+	Sign in with ChatGPT returns ``{"models": [{"slug", "display_name",
+	"description", "visibility", "supported_reasoning_levels",
+	"input_modalities", ...}]}`` in server-recommended order. Standard API
+	responses use ``{"data": [{"id", ...}]}``. Both shapes are handled here.
+	"""
+	if not isinstance(parsed, dict):
+		return []
+	results: List[Dict[str, Any]] = []
+	seen = set()
+
+	rawModels = parsed.get("models")
+	if isinstance(rawModels, list):
+		for item in rawModels:
+			if not isinstance(item, dict):
+				continue
+			visibility = str(item.get("visibility") or "list").lower()
+			if visibility != "list":
+				continue
+			if item.get("supported_in_api") is False:
+				continue
+			slug = str(item.get("slug") or item.get("id") or "").strip()
+			if not slug or slug in seen:
+				continue
+			seen.add(slug)
+			efforts: List[str] = []
+			for level in item.get("supported_reasoning_levels") or ():
+				if isinstance(level, dict) and isinstance(level.get("effort"), str):
+					efforts.append(level["effort"])
+				elif isinstance(level, str):
+					efforts.append(level)
+			modalities = [
+				str(m) for m in (item.get("input_modalities") or ()) if isinstance(m, str)
+			]
+			results.append({
+				"id": slug,
+				"displayName": str(item.get("display_name") or slug).strip(),
+				"description": str(item.get("description") or "").strip(),
+				"efforts": tuple(efforts),
+				"modalities": tuple(modalities),
+			})
+		return results
+
+	rawData = parsed.get("data")
+	if isinstance(rawData, list):
+		for item in rawData:
+			if not isinstance(item, dict):
+				continue
+			slug = str(item.get("id") or item.get("slug") or "").strip()
+			if not slug or slug in seen:
+				continue
+			seen.add(slug)
+			results.append({
+				"id": slug,
+				"displayName": str(item.get("display_name") or slug).strip(),
+				"description": str(item.get("description") or "").strip(),
+				"efforts": (),
+				"modalities": (),
+			})
+	return results
+
+
+def readCodexModelsCache() -> List[Dict[str, Any]]:
+	"""Read the local Codex CLI model cache if present (``~/.codex/models_cache.json``)."""
+	codexHome = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+	cachePath = os.path.join(codexHome, "models_cache.json")
+	if not os.path.isfile(cachePath):
+		return []
+	try:
+		with open(cachePath, "r", encoding="utf-8", errors="replace") as handle:
+			parsed = json.load(handle)
+		return parseChatGptModelsPayload(parsed)
+	except Exception:
+		log.debugWarning("AI Assistant: could not read Codex models cache", exc_info=True)
+		return []
+
+
+def fetchChatGptOAuthModels(tokenPath: str, timeout: int = 30) -> List[Dict[str, Any]]:
+	"""Fetch the models available to the signed-in ChatGPT OAuth account."""
 	token = getValidChatGptAccessToken(tokenPath, timeout=timeout)
 	req = urllib.request.Request(
 		OPENAI_MODELS_URL,
@@ -1086,15 +1165,42 @@ def fetchChatGptOAuthModels(tokenPath: str, timeout: int = 30) -> List[str]:
 	try:
 		with urllib.request.urlopen(req, timeout=min(timeout, 30)) as resp:
 			parsed = json.loads(resp.read().decode("utf-8", "replace"))
+	except urllib.error.HTTPError as e:
+		try:
+			detail = e.read().decode("utf-8", "replace")
+		except Exception:
+			detail = ""
+		raise PlanAuthError(
+			"Could not load ChatGPT models (HTTP {0}). {1}".format(
+				e.code, _extractJsonError(detail) if detail else ""
+			).strip()
+		)
 	except Exception as e:
 		raise PlanAuthError("Could not load ChatGPT models: {0}".format(e))
-	data = parsed.get("data") if isinstance(parsed, dict) else None
-	if not isinstance(data, list):
-		return []
-	return sorted(
-		str(item["id"])
-		for item in data
-		if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+	return parseChatGptModelsPayload(parsed)
+
+
+def fetchChatGptPlanModels(
+	tokenPath: str,
+	authMode: str = "auto",
+	codexPath: str = "",
+	timeout: int = 30,
+) -> List[Dict[str, Any]]:
+	"""Fetch the live model list for the active ChatGPT plan backend."""
+	record = loadChatGptTokens(tokenPath)
+	hasOAuth = bool(record.get("access_token") or record.get("refresh_token"))
+	if authMode == "oauth" or (authMode == "auto" and hasOAuth):
+		return fetchChatGptOAuthModels(tokenPath, timeout=timeout)
+	if authMode == "codex" or (authMode == "auto" and getCodexStatus(codexPath)[0]):
+		cached = readCodexModelsCache()
+		if cached:
+			return cached
+		raise PlanAuthError(
+			"Codex CLI is signed in, but its local model cache was not found yet. "
+			"Run one command in Codex CLI or sign in with browser OAuth to load live models."
+		)
+	raise PlanAuthError(
+		"Sign in with ChatGPT first before refreshing the ChatGPT plan model list."
 	)
 
 

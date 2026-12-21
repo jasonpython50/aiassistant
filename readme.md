@@ -156,6 +156,12 @@ You will need a key from each provider you want to use:
 
 ## Changes
 
+### Version 28.0.1
+
+- Fixed fetching live models for the **ChatGPT plan** service: OpenAI's Sign in with ChatGPT `/v1/models` endpoint returns a `models` list with `slug`, `display_name`, `visibility`, `input_modalities`, and `supported_reasoning_levels` rather than the legacy API `data`/`id` shape.
+- Updated the built-in ChatGPT plan model list to the current ChatGPT plan vision models (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6.2-astra`, `gpt-6.1-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-6-sol`, `gpt-5.6-luna`), removing legacy models that ChatGPT plans reject.
+- Live ChatGPT plan models are now fetched automatically after signing in or opening settings while signed in, preserving OpenAI's recommended ordering, and also supporting Codex CLI's local model cache.
+
 ### Version 28.0.0
 
 - Added focused image description with `Control+Shift+J` (and an unassigned copy-only image description command). Works anywhere on Windows—including WhatsApp Desktop chat bubbles and photo viewers, web browsers in browse mode, File Explorer image files, desktop icons, and clipboard images—with follow-up questions about the described image inside the response window.

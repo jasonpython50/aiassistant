@@ -296,10 +296,10 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 		"authType": "plan",
 		"models": [
 			_model(
-				"gpt-5.6-terra",
+				"gpt-6.3-astra",
 				_(
-					"GPT-5.6 Terra via your ChatGPT plan. Strong vision and balanced reasoning "
-					"for everyday text and image descriptions."
+					"GPT-6.3-Astra via your ChatGPT plan. OpenAI's most capable and intuitive "
+					"model, supporting text, images and audio."
 				),
 				temperature=False,
 				effort="openai",
@@ -307,8 +307,65 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 				minTokens=_REASONING_FLOOR,
 			),
 			_model(
-				"gpt-5.6-sol",
-				_("GPT-5.6 Sol via your ChatGPT plan. Deepest vision and reasoning, slower replies."),
+				"gpt-6.2-sol",
+				_(
+					"GPT-6.2-Sol via your ChatGPT plan. Fast, go-to model for everyday questions "
+					"and image descriptions."
+				),
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_FULL_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gpt-6.1-terra",
+				_(
+					"GPT-6.1 Terra via your ChatGPT plan. Efficient model that excels at visual "
+					"understanding and image description."
+				),
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_FULL_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gpt-6.2-astra",
+				_(
+					"GPT-6.2-Astra via your ChatGPT plan. Previous generation model for complex "
+					"reasoning and vision tasks."
+				),
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_FULL_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gpt-6.1-sol",
+				_("GPT-6.1-Sol via your ChatGPT plan. Previous generation everyday model with vision."),
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_FULL_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gpt-6-luna",
+				_("GPT-6-Luna via your ChatGPT plan. Fast and lightweight model for quick tasks."),
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_FULL_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gpt-6-astra",
+				_("GPT-6-Astra via your ChatGPT plan. Earlier GPT-6 model for complex work."),
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_FULL_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gpt-6-sol",
+				_("GPT-6-Sol via your ChatGPT plan. Earlier GPT-6 everyday model."),
 				temperature=False,
 				effort="openai",
 				effortValues=_OPENAI_FULL_EFFORT,
@@ -316,39 +373,11 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 			),
 			_model(
 				"gpt-5.6-luna",
-				_("GPT-5.6 Luna via your ChatGPT plan. Fastest replies for quick image and text tasks."),
+				_("GPT-5.6-Luna via your ChatGPT plan. Legacy fast model for simpler tasks."),
 				temperature=False,
 				effort="openai",
 				effortValues=_OPENAI_FULL_EFFORT,
 				minTokens=_REASONING_FLOOR,
-			),
-			_model(
-				"gpt-5.5",
-				_("GPT-5.5 via your ChatGPT plan. Previous generation flagship with vision support."),
-				temperature=False,
-				effort="openai",
-				effortValues=_OPENAI_BASIC_EFFORT,
-				minTokens=_REASONING_FLOOR,
-			),
-			_model(
-				"gpt-5.4",
-				_("GPT-5.4 via your ChatGPT plan. Capable reasoning and vision model."),
-				temperature=False,
-				effort="openai",
-				effortValues=_OPENAI_BASIC_EFFORT,
-				minTokens=_REASONING_FLOOR,
-			),
-			_model(
-				"gpt-5.4-mini",
-				_("GPT-5.4 mini via your ChatGPT plan. Fast compact vision and reasoning model."),
-				temperature=False,
-				effort="openai",
-				effortValues=_OPENAI_BASIC_EFFORT,
-				minTokens=_REASONING_FLOOR,
-			),
-			_model(
-				"gpt-4o",
-				_("GPT-4o via your ChatGPT plan. Quick non-reasoning vision model."),
 			),
 		],
 	},
@@ -648,9 +677,16 @@ def _getDynamicCatalog(serviceId: str) -> Dict[str, Dict[str, Any]]:
 
 
 def getModelIds(serviceId: str) -> List[str]:
-	"""Return the identifiers of every model offered by ``serviceId``."""
-	ids = [entry["id"] for entry in getProvider(serviceId)["models"]]
+	"""Return the identifiers of every model offered by ``serviceId``.
+
+	For plan services (ChatGPT and Antigravity), once the live list for the
+	user's account has been loaded, show that exact live list in server order
+	so retired or ineligible models are never picked ahead of live ones.
+	"""
 	catalog = _getDynamicCatalog(serviceId)
+	if serviceId in ("chatgpt", "antigravity") and catalog:
+		return list(catalog.keys())
+	ids = [entry["id"] for entry in getProvider(serviceId)["models"]]
 	if catalog:
 		ids.extend(sorted(identifier for identifier in catalog if identifier not in ids))
 	return ids
@@ -658,10 +694,12 @@ def getModelIds(serviceId: str) -> List[str]:
 
 def findModel(serviceId: str, modelId: str) -> Dict[str, Any]:
 	"""Look ``modelId`` up in ``serviceId``."""
+	catalog = _getDynamicCatalog(serviceId)
+	if serviceId in ("chatgpt", "antigravity") and modelId in catalog:
+		return catalog[modelId]
 	for entry in getProvider(serviceId)["models"]:
 		if entry["id"] == modelId:
 			return entry
-	catalog = _getDynamicCatalog(serviceId)
 	if modelId in catalog:
 		return catalog[modelId]
 	if serviceId == "openrouter":
@@ -807,23 +845,46 @@ def fetchAntigravityCatalog(configuredPath: str, timeout: int) -> Dict[str, Dict
 	return catalog
 
 
-def fetchChatGptCatalog(tokenPath: str, timeout: int) -> Dict[str, Dict[str, Any]]:
-	"""Fetch the models available to the signed-in ChatGPT OAuth account."""
+def fetchChatGptCatalog(
+	tokenPath: str,
+	timeout: int,
+	authMode: str = "auto",
+	codexPath: str = "",
+) -> Dict[str, Dict[str, Any]]:
+	"""Fetch the models available to the signed-in ChatGPT plan account."""
 	global _chatGptCatalog
 	try:
-		ids = planAuth.fetchChatGptOAuthModels(tokenPath, timeout=timeout)
+		entries = planAuth.fetchChatGptPlanModels(
+			tokenPath,
+			authMode=authMode,
+			codexPath=codexPath,
+			timeout=timeout,
+		)
 	except planAuth.PlanAuthError as e:
 		raise AiAssistantError(str(e))
-	if not ids:
+	if not entries:
 		raise AiAssistantError(_("ChatGPT returned no models for this account."))
 	catalog: Dict[str, Dict[str, Any]] = {}
-	for modelId in ids:
+	for entry in entries:
+		modelId = entry["id"]
+		display = entry.get("displayName") or modelId
+		descText = entry.get("description") or ""
+		modalities = entry.get("modalities") or ()
+		parts = ["{0}.".format(display)]
+		if descText:
+			parts.append(descText)
+		if "image" in modalities:
+			parts.append(_("Supports images."))
+		parts.append(_("Available on your signed-in ChatGPT plan."))
+		efforts = tuple(v for v in (entry.get("efforts") or ()) if v in EFFORT_LADDER)
+		if not efforts:
+			efforts = _OPENAI_FULL_EFFORT
 		catalog[modelId] = _model(
 			modelId,
-			_("{model}. Available on your signed-in ChatGPT plan.").format(model=modelId),
+			" ".join(parts),
 			temperature=False,
 			effort="openai",
-			effortValues=_OPENAI_BASIC_EFFORT,
+			effortValues=efforts,
 			minTokens=_REASONING_FLOOR,
 		)
 	_chatGptCatalog = catalog
@@ -1854,6 +1915,14 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			return
 		self.agyStatusCtrl.SetValue(agyMsg)
 		self.chatgptStatusCtrl.SetValue(cgMsg)
+		# Automatically populate the live ChatGPT plan catalog on first open when signed in.
+		if (
+			self.getSelectedService() == "chatgpt"
+			and not _chatGptCatalog
+			and not self._fetching
+			and cgMsg.startswith("Signed in")
+		):
+			self._fetchModelsInBackground("chatgpt", announce=False)
 
 	def _runAuthTask(self, startMessage: str, task: Callable[[], str]):
 		if self._authBusy:
@@ -1882,6 +1951,8 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			ui.message(errorMsg)
 		elif successMsg:
 			ui.message(successMsg)
+		if self.getSelectedService() in ("chatgpt", "antigravity"):
+			self.refreshModels()
 		self.refreshPlanStatusesAsync()
 
 	def onAntigravitySignIn(self, event):
@@ -1918,6 +1989,10 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 
 		def _oauthLogin() -> str:
 			record = planAuth.signInChatGptOAuth(tokenPath, hostId)
+			try:
+				fetchChatGptCatalog(tokenPath, 20, authMode="oauth", codexPath=codexPath)
+			except AiAssistantError:
+				log.debugWarning("AI Assistant: could not pre-load ChatGPT models after sign-in", exc_info=True)
 			label = record.get("email") or record.get("name") or _("your ChatGPT account")
 			return _("Signed in with ChatGPT ({account}).").format(account=label)
 
@@ -2137,7 +2212,7 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 		remembered = self._serviceModels.get(serviceId) or {}
 		savedModel = remembered.get("model") or ""
 		self.modelIds = getModelIds(serviceId)
-		if serviceId in ("openrouter", "antigravity", "chatgpt") and savedModel and savedModel not in self.modelIds:
+		if serviceId == "openrouter" and savedModel and savedModel not in self.modelIds:
 			self.modelIds.append(savedModel)
 		self.modelChoice.Set(self.modelIds)
 		if self.modelIds:
@@ -2161,6 +2236,9 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 		self._rememberShownService()
 		self._shownService = self.getSelectedService()
 		self.refreshModels()
+		if self._shownService == "chatgpt" and not _chatGptCatalog and not self._fetching:
+			if self.chatgptStatusCtrl.GetValue().startswith("Signed in"):
+				self._fetchModelsInBackground("chatgpt", announce=False)
 		event.Skip()
 
 	def onModelChange(self, event):
@@ -2174,10 +2252,19 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 		serviceId = self.getSelectedService()
 		if serviceId not in ("openrouter", "antigravity", "chatgpt"):
 			return
+		self._fetchModelsInBackground(serviceId, announce=True)
+
+	def _fetchModelsInBackground(self, serviceId: str, announce: bool):
 		self._fetching = True
-		ui.message(_("Getting the model list for {service}.").format(service=PROVIDERS[serviceId]["label"]))
+		if announce:
+			ui.message(
+				_("Getting the model list for {service}.").format(service=PROVIDERS[serviceId]["label"])
+			)
 		timeout = min(self.timeoutEdit.GetValue(), 60)
-		agyPath = config.conf[CONFIG_SECTION]["antigravityCliPath"]
+		conf = config.conf[CONFIG_SECTION]
+		agyPath = conf["antigravityCliPath"]
+		codexPath = conf["codexCliPath"]
+		chatgptMode = self._getSelectedChatGptMode()
 		tokenPath = getChatGptTokenPath()
 
 		def fetch():
@@ -2187,29 +2274,33 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 				elif serviceId == "antigravity":
 					catalog = fetchAntigravityCatalog(agyPath, timeout)
 				else:
-					catalog = fetchChatGptCatalog(tokenPath, timeout)
-				wx.CallAfter(self._onModelsFetched, serviceId, len(catalog), None)
+					catalog = fetchChatGptCatalog(
+						tokenPath, timeout, authMode=chatgptMode, codexPath=codexPath
+					)
+				wx.CallAfter(self._onModelsFetched, serviceId, len(catalog), None, announce)
 			except AiAssistantError as e:
-				wx.CallAfter(self._onModelsFetched, serviceId, 0, str(e))
+				wx.CallAfter(self._onModelsFetched, serviceId, 0, str(e), announce)
 			except Exception as e:
 				log.error("AI Assistant: could not load the model catalogue", exc_info=True)
-				wx.CallAfter(self._onModelsFetched, serviceId, 0, str(e))
+				wx.CallAfter(self._onModelsFetched, serviceId, 0, str(e), announce)
 
 		threading.Thread(target=fetch, name="AiAssistantCatalog", daemon=True).start()
 
-	def _onModelsFetched(self, serviceId: str, count: int, error: Optional[str]):
+	def _onModelsFetched(self, serviceId: str, count: int, error: Optional[str], announce: bool = True):
 		if not _isAlive(self):
 			return
 		self._fetching = False
 		if error:
-			ui.message(error)
+			if announce:
+				ui.message(error)
 			return
 		if self.getSelectedService() == serviceId:
 			self._rememberShownService()
 			self.refreshModels()
-		ui.message(
-			_("{count} models loaded. They are now in the model list.").format(count=count)
-		)
+		if announce:
+			ui.message(
+				_("{count} models loaded. They are now in the model list.").format(count=count)
+			)
 
 	def onExplain(self, event):
 		text = "\n\n".join(
@@ -2476,9 +2567,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					)
 				)
 				return None
-		modelId = (conf["customModel"] or "").strip() or conf["selectedModel"]
-		if not modelId:
-			modelId = getModelIds(serviceId)[0]
+		customModel = (conf["customModel"] or "").strip()
+		modelId = customModel or conf["selectedModel"]
+		available = getModelIds(serviceId)
+		if not modelId or (serviceId == "chatgpt" and not customModel and modelId not in available):
+			modelId = available[0]
 		return Conversation(serviceId, findModel(serviceId, modelId), apiKey, self.readSettings())
 
 	def startRequest(self, mode: str):

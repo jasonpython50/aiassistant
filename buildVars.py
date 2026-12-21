@@ -30,7 +30,7 @@ then have the answer read aloud, shown in a window, or copied straight to the cl
 Supports follow-up questions, custom instructions, image description and prompt templates."""
 	),
 	# version
-	"addon_version": "28.0.0",
+	"addon_version": "28.0.1",
 	# Author(s)
 	"addon_author": "Emmanuel Asamoah <emmanuelasamoah179@gmail.com>",
 	# URL for the add-on documentation support

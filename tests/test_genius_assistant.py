@@ -435,6 +435,88 @@ class TestPlanAuthAndVisionPayloads(unittest.TestCase):
 			self.assertIn("user@example.com", msg)
 			self.assertEqual(planAuth.getValidChatGptAccessToken(tokPath), "tok_123")
 
+	def test_parse_chatgpt_live_models_payload_and_ordering(self):
+		payload = {
+			"models": [
+				{
+					"slug": "gpt-6.3-astra",
+					"display_name": "GPT-6.3-Astra",
+					"description": "Our most capable model.",
+					"visibility": "list",
+					"supported_in_api": True,
+					"input_modalities": ["text", "image", "audio"],
+					"supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}, {"effort": "xhigh"}],
+				},
+				{
+					"slug": "gpt-reserve",
+					"display_name": "GPT-Reserve",
+					"visibility": "hide",
+					"supported_in_api": True,
+				},
+				{
+					"slug": "gpt-6.1-terra",
+					"display_name": "GPT-6.1 Terra",
+					"description": "Excels at visual understanding.",
+					"visibility": "list",
+					"supported_in_api": True,
+					"input_modalities": ["text", "image"],
+					"supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}],
+				},
+			]
+		}
+		parsed = planAuth.parseChatGptModelsPayload(payload)
+		self.assertEqual([m["id"] for m in parsed], ["gpt-6.3-astra", "gpt-6.1-terra"])
+		self.assertEqual(parsed[0]["efforts"], ("low", "high", "xhigh"))
+		self.assertIn("image", parsed[1]["modalities"])
+
+		with mock.patch.object(planAuth, "fetchChatGptPlanModels", return_value=parsed):
+			ga.fetchChatGptCatalog("unused.json", 15)
+		try:
+			# Preserves exact server order (not alphabetical) and excludes retired defaults.
+			self.assertEqual(ga.getModelIds("chatgpt"), ["gpt-6.3-astra", "gpt-6.1-terra"])
+			info = ga.findModel("chatgpt", "gpt-6.1-terra")
+			self.assertIn("Supports images.", info["description"])
+			self.assertEqual(info["effortValues"], ("low", "medium"))
+		finally:
+			ga._chatGptCatalog = {}
+
+	def test_plugin_migrates_retired_chatgpt_model_automatically(self):
+		conf = sys.modules["config"].conf
+		conf[ga.CONFIG_SECTION] = {
+			"openaiApiKey": "",
+			"anthropicApiKey": "",
+			"geminiApiKey": "",
+			"cohereApiKey": "",
+			"xaiApiKey": "",
+			"openrouterApiKey": "",
+			"apiService": "chatgpt",
+			"selectedModel": "gpt-5.5",
+			"customModel": "",
+			"serviceModels": "",
+			"systemPrompt": "",
+			"promptTemplate": "",
+			"imagePrompt": "",
+			"chatgptAuthMode": "auto",
+			"chatgptHostId": "",
+			"antigravityCliPath": "",
+			"codexCliPath": "",
+			"maxTokens": 2048,
+			"temperature": 0.7,
+			"reasoningEffort": "low",
+			"requestTimeout": 60,
+			"read_response": True,
+			"cleanMarkdown": True,
+			"useClipboardFallback": True,
+			"speakOnCopy": False,
+			"cleanMarkdownOnCopy": False,
+			"beepWhileWaiting": False,
+		}
+		plugin = ga.GlobalPlugin()
+		conv = plugin._newConversation()
+		self.assertIsNotNone(conv)
+		self.assertEqual(conv.modelInfo["id"], "gpt-6.3-astra")
+		plugin.terminate()
+
 	def test_plugin_start_image_request_works_with_plan_provider_without_api_key(self):
 		conf = sys.modules["config"].conf
 		conf[ga.CONFIG_SECTION] = {
