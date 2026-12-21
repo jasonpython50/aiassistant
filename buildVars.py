@@ -24,13 +24,13 @@ addon_info = {
 	# Add-on description
 	# Translators: Long description to be shown for this add-on on add-on information from add-ons manager
 	"addon_description": _(
-		"""Send selected text or focused images (anywhere on Windows or inside WhatsApp) to OpenAI,
-ChatGPT plan, Anthropic, xAI, Google Gemini, Google Antigravity plan, Cohere or OpenRouter,
+		"""Send selected text, focused images (anywhere on Windows or inside WhatsApp), or the entire screen
+to OpenAI, ChatGPT plan, Anthropic, xAI, Google Gemini, Google Antigravity plan, Cohere or OpenRouter,
 then have the answer read aloud, shown in a window, or copied straight to the clipboard.
-Supports follow-up questions, custom instructions, image description and prompt templates."""
+Supports follow-up questions, custom instructions, image and screen description, and prompt templates."""
 	),
 	# version
-	"addon_version": "28.0.1",
+	"addon_version": "28.1.0",
 	# Author(s)
 	"addon_author": "Emmanuel Asamoah <emmanuelasamoah179@gmail.com>",
 	# URL for the add-on documentation support

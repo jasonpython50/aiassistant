@@ -5,7 +5,7 @@
 
 """Send selected text or a focused image to an AI model and read, show or copy the reply.
 
-Three default gestures drive the add-on:
+Four default gestures drive the add-on:
 
 * ``control+shift+k`` sends selected text and shows the reply in a window,
   where follow-up questions can be asked.
@@ -14,6 +14,9 @@ Three default gestures drive the add-on:
 * ``control+shift+j`` captures the focused image anywhere on Windows or inside
   WhatsApp, sends it to a vision model, and shows the description in a window
   where follow-up questions about the image can be asked.
+* ``control+shift+alt+j`` captures the entire screen, sends it to a vision
+  model, and shows the screen description in a window where follow-up
+  questions can be asked.
 
 Every network and CLI call happens on a background thread. Everything that
 touches NVDA or wx is marshalled back onto the main thread with
@@ -90,6 +93,13 @@ DEFAULT_IMAGE_PROMPT = _(
 	"Describe this image clearly and concisely for a blind screen reader user. "
 	"Include any visible text verbatim, the main subjects or people, important details, "
 	"colors, and layout so the user can fully understand what is shown."
+)
+
+#: Default instruction used by Control+Shift+Alt+J for full-screen descriptions.
+DEFAULT_SCREEN_PROMPT = _(
+	"Describe the entire computer screen clearly and concisely for a blind screen reader user. "
+	"Start by stating which application or window is open, then summarize the overall layout, "
+	"main content, any popups, dialogs, error messages, notifications, and important visible text verbatim."
 )
 
 #: Options for how the ChatGPT plan provider authenticates.
@@ -958,11 +968,22 @@ def buildQuestionPrompt(question: str, text: Optional[str]) -> str:
 
 
 def buildImagePrompt(customImagePrompt: str, sourceLabel: str = "") -> str:
-	"""Build the prompt sent alongside a captured image."""
+	"""Build the prompt sent alongside a captured focused image."""
 	base = (customImagePrompt or "").strip() or DEFAULT_IMAGE_PROMPT
 	label = (sourceLabel or "").strip()
 	if label and label.lower() not in ("focused image", "focused item", "displayed image", "clipboard image"):
 		return _("{prompt}\n\nContext label from screen reader: {label}").format(
+			prompt=base, label=label
+		)
+	return base
+
+
+def buildScreenPrompt(customImagePrompt: str, sourceLabel: str = "") -> str:
+	"""Build the prompt sent alongside a full-screen screenshot."""
+	base = (customImagePrompt or "").strip() or DEFAULT_SCREEN_PROMPT
+	label = (sourceLabel or "").strip()
+	if label and label.lower() != "full screen":
+		return _("{prompt}\n\nActive window context: {label}").format(
 			prompt=base, label=label
 		)
 	return base
@@ -2445,6 +2466,26 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	@scriptHandler.script(
 		description=_(
+			"Describes the entire screen and shows the description in a window"
+		),
+		gesture="kb:control+shift+alt+j",
+		category=SCRIPT_CATEGORY,
+	)
+	def script_describeScreen(self, gesture):
+		self.startScreenRequest(MODE_WINDOW)
+
+	@scriptHandler.script(
+		description=_(
+			"Describes the entire screen and copies the description to the clipboard "
+			"without showing it"
+		),
+		category=SCRIPT_CATEGORY,
+	)
+	def script_describeScreenAndCopy(self, gesture):
+		self.startScreenRequest(MODE_COPY)
+
+	@scriptHandler.script(
+		description=_(
 			"Asks the AI model a question you type. The selected text, if any, is sent with it"
 		),
 		category=SCRIPT_CATEGORY,
@@ -2622,6 +2663,34 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			windowTitle=_("Image description"),
 		)
 
+	def startScreenRequest(self, mode: str):
+		"""Capture the entire active screen on the main thread, then describe it."""
+		if self._isBusy():
+			return
+		conversation = self._newConversation()
+		if conversation is None:
+			return
+		try:
+			captured = imageCapture.captureFullScreen()
+		except imageCapture.ImageCaptureError as e:
+			ui.message(str(e))
+			return
+		except Exception as e:
+			log.error("AI Assistant: full-screen capture failed", exc_info=True)
+			ui.message(_("Could not capture the screen. {error}").format(error=e))
+			return
+
+		prompt = buildScreenPrompt(conversation.settings["imagePrompt"], captured.sourceLabel)
+		self._send(
+			conversation,
+			prompt,
+			_("Describe screen"),
+			mode,
+			images=[captured.toAttachmentDict()],
+			windowTitle=_("Screen description"),
+			progressMessage=_("Describing the screen with {model}, please wait."),
+		)
+
 	def _askQuestion(self, conversation: Conversation, text: Optional[str]):
 		"""Show the question dialog, then send the question."""
 		if text:
@@ -2655,6 +2724,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		window: Optional[ResponseWindow] = None,
 		images: Optional[List[Dict[str, Any]]] = None,
 		windowTitle: Optional[str] = None,
+		progressMessage: Optional[str] = None,
 	) -> bool:
 		"""Start one request in the background. Returns ``False`` if busy."""
 		if self._isBusy():
@@ -2666,7 +2736,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if images:
 			userMsg["images"] = images
 		messages = conversation.messages + [userMsg]
-		if images:
+		if progressMessage:
+			ui.message(progressMessage.format(model=conversation.modelInfo["id"]))
+		elif images:
 			ui.message(
 				_("Describing image with {model}, please wait.").format(
 					model=conversation.modelInfo["id"]

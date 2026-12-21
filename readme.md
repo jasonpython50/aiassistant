@@ -7,6 +7,7 @@ Genius AI Assistant lets you send selected text or focused images to a large lan
 ## Features
 
 - Describe the focused image anywhere on your PC or inside WhatsApp with `Control+Shift+J`, including photos in WhatsApp chat bubbles or media viewers, web images in browse mode, image files in File Explorer, desktop icons, and clipboard images
+- Describe the entire screen with `Control+Shift+Alt+J` (including open apps, dialogs, popups, notifications, and visible text), with follow-up questions about what is on screen
 - Sign in with subscription plans (no API key needed, fully Terms-of-Service compliant):
     - **Google Antigravity plan**, using the official unmodified Antigravity CLI (`agy`) over Google's official Agent Client Protocol (ACP) and `agy login` sign-in, unlocking Gemini 4 Neon, Gemini 4 Carbon, Gemini Helium and Gemini 4 Hydrogen vision models
     - **ChatGPT plan (Plus, Pro, Team, Enterprise)**, using OpenAI's official "Sign in with ChatGPT" OAuth 2.0 + PKCE flow against the Responses API, with automatic support for the official OpenAI Codex CLI (`codex`) when installed
@@ -41,6 +42,8 @@ Genius AI Assistant lets you send selected text or focused images to a large lan
 | Send the selected text and copy the answer to the clipboard, showing nothing | Control+Shift+L |
 | Describe the focused image anywhere on Windows or inside WhatsApp and show it in a window | Control+Shift+J |
 | Describe the focused image and copy the description to the clipboard, showing nothing | Not assigned |
+| Describe the entire screen and show the description in a window | Control+Shift+Alt+J |
+| Describe the entire screen and copy the description to the clipboard, showing nothing | Not assigned |
 | Type a question about the selected text, then show the answer | Not assigned |
 | Cancel the request in progress | Not assigned |
 | Copy the most recent answer to the clipboard again | Not assigned |
@@ -69,6 +72,11 @@ To get an answer without a window appearing, press Control+Shift+L instead. The 
     - Any visual control or picture in Windows apps, or an image copied to the clipboard when clipboard fallback is enabled
 2. Press **Control+Shift+J**. The add-on captures the image and sends it to your chosen vision model.
 3. Read or listen to the description, and press **Alt+F** if you want to ask follow-up questions about details or text inside the image.
+
+### Describing the entire screen
+
+1. Press **Control+Shift+Alt+J** anywhere on your PC. The add-on captures the active display and sends it to your chosen vision model.
+2. Listen to or read the description of the open application, layout, popups, dialogs, notifications, and visible text, then press **Alt+F** to ask follow-up questions about anything on screen.
 
 If nothing is selected, the add-on uses the text (or image, for Control+Shift+J) on the clipboard instead. Turn that off in settings if you would rather it simply tell you that nothing was focused.
 
@@ -155,6 +163,10 @@ You will need a key from each provider you want to use:
 - **Nothing happens.** Check the NVDA log, in the NVDA menu under Tools, for entries beginning "AI Assistant".
 
 ## Changes
+
+### Version 28.1.0
+
+- Added full-screen description with `Control+Shift+Alt+J` (and an unassigned copy-only screen description command). Captures the entire active monitor with active window context, summarizes the open application, layout, popups, dialogs, notifications, and visible text verbatim, and supports follow-up questions about the screen in the response window.
 
 ### Version 28.0.1
 

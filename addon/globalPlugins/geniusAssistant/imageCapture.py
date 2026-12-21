@@ -119,11 +119,32 @@ _CHROME_KEYWORDS = (
 	"search",
 )
 
-#: Win32 GetSystemMetrics constants for the virtual desktop across all monitors.
+#: Win32 GetSystemMetrics constants for the primary and virtual desktop.
+_SM_CXSCREEN = 0
+_SM_CYSCREEN = 1
 _SM_XVIRTUALSCREEN = 76
 _SM_YVIRTUALSCREEN = 77
 _SM_CXVIRTUALSCREEN = 78
 _SM_CYVIRTUALSCREEN = 79
+_MONITOR_DEFAULTTONEAREST = 2
+
+
+class _WinRect(ctypes.Structure):
+	_fields_ = [
+		("left", ctypes.c_long),
+		("top", ctypes.c_long),
+		("right", ctypes.c_long),
+		("bottom", ctypes.c_long),
+	]
+
+
+class _MonitorInfo(ctypes.Structure):
+	_fields_ = [
+		("cbSize", ctypes.c_ulong),
+		("rcMonitor", _WinRect),
+		("rcWork", _WinRect),
+		("dwFlags", ctypes.c_ulong),
+	]
 
 
 class ImageCaptureError(Exception):
@@ -521,6 +542,36 @@ def _getVirtualScreenBounds() -> Optional[Tuple[int, int, int, int]]:
 	return None
 
 
+def _getActiveMonitorBounds(hwnd: Optional[int] = None) -> Optional[Tuple[int, int, int, int]]:
+	"""Return ``(left, top, width, height)`` for the active monitor.
+
+	On multi-monitor setups, capturing the active monitor keeps UI text sharp
+	rather than stretching across multiple screens. Falls back to the primary
+	display or full virtual desktop if monitor info is unavailable.
+	"""
+	try:
+		user32 = ctypes.windll.user32
+		targetHwnd = hwnd or user32.GetForegroundWindow()
+		if targetHwnd:
+			hMonitor = user32.MonitorFromWindow(targetHwnd, _MONITOR_DEFAULTTONEAREST)
+			if hMonitor:
+				info = _MonitorInfo()
+				info.cbSize = ctypes.sizeof(_MonitorInfo)
+				if user32.GetMonitorInfoW(hMonitor, ctypes.byref(info)):
+					rc = info.rcMonitor
+					w = int(rc.right - rc.left)
+					h = int(rc.bottom - rc.top)
+					if w >= MIN_CAPTURE_DIMENSION and h >= MIN_CAPTURE_DIMENSION:
+						return (int(rc.left), int(rc.top), w, h)
+		sw = int(user32.GetSystemMetrics(_SM_CXSCREEN))
+		sh = int(user32.GetSystemMetrics(_SM_CYSCREEN))
+		if sw >= MIN_CAPTURE_DIMENSION and sh >= MIN_CAPTURE_DIMENSION:
+			return (0, 0, sw, sh)
+	except Exception:
+		log.debugWarning("AI Assistant: could not query active monitor bounds", exc_info=True)
+	return _getVirtualScreenBounds()
+
+
 def clampRectToScreen(
 	rect: Tuple[int, int, int, int],
 	screenBounds: Optional[Tuple[int, int, int, int]] = None,
@@ -698,3 +749,18 @@ def captureFocusedImage(allowClipboardFallback: bool = True) -> CapturedImage:
 		"No focused image was found. Move focus to an image, a WhatsApp photo message, "
 		"or an image file, then try again."
 	)
+
+
+def captureFullScreen() -> CapturedImage:
+	"""Capture the entire active display so an AI vision model can describe the screen.
+
+	Must be called on NVDA's main thread because it reads ``wx.ScreenDC``.
+	"""
+	fg = api.getForegroundObject() if api else None
+	fgHwnd = _safeAttr(fg, "windowHandle")
+	fgTitle = str(_safeAttr(fg, "name", "") or "").strip()
+	rect = _getActiveMonitorBounds(fgHwnd)
+	if rect is None:
+		raise ImageCaptureError("Could not determine the screen dimensions to capture.")
+	label = "full screen ({0})".format(fgTitle) if fgTitle else "full screen"
+	return captureScreenRect(rect, sourceLabel=label)

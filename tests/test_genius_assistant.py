@@ -252,6 +252,7 @@ class TestImageCapture(unittest.TestCase):
 class TestPlanAuthAndVisionPayloads(unittest.TestCase):
 	def test_gestures_and_providers_registered(self):
 		self.assertEqual(ga.GlobalPlugin.script_describeFocusedImage.__script_meta__["gesture"], "kb:control+shift+j")
+		self.assertEqual(ga.GlobalPlugin.script_describeScreen.__script_meta__["gesture"], "kb:control+shift+alt+j")
 		self.assertEqual(ga.GlobalPlugin.script_processWithAI.__script_meta__["gesture"], "kb:control+shift+k")
 		self.assertEqual(ga.GlobalPlugin.script_processAndCopy.__script_meta__["gesture"], "kb:control+shift+l")
 		self.assertIn("antigravity", ga.PROVIDERS)
@@ -573,6 +574,75 @@ class TestPlanAuthAndVisionPayloads(unittest.TestCase):
 		self.assertEqual(sentArgs["images"][0]["mimeType"], "image/png")
 		self.assertIn("WhatsApp photo", sentArgs["prompt"])
 		self.assertEqual(sentArgs["windowTitle"], "Image description")
+		plugin.terminate()
+
+
+	def test_capture_full_screen_uses_active_monitor_and_window_title(self):
+		fg = _FakeObj(name="WhatsApp")
+		fg.windowHandle = 12345
+		expectedImg = imageCapture.CapturedImage(b"\x89PNG\r\n\x1a\n", "image/png", "full screen (WhatsApp)", 1920, 1080)
+		with mock.patch.object(imageCapture.api, "getForegroundObject", return_value=fg), \
+			mock.patch.object(imageCapture, "_getActiveMonitorBounds", return_value=(0, 0, 1920, 1080)), \
+			mock.patch.object(imageCapture, "captureScreenRect", return_value=expectedImg) as capMock:
+			result = imageCapture.captureFullScreen()
+		self.assertIs(result, expectedImg)
+		capMock.assert_called_once_with((0, 0, 1920, 1080), sourceLabel="full screen (WhatsApp)")
+
+	def test_plugin_start_screen_request_end_to_end(self):
+		conf = sys.modules["config"].conf
+		conf[ga.CONFIG_SECTION] = {
+			"openaiApiKey": "",
+			"anthropicApiKey": "",
+			"geminiApiKey": "",
+			"cohereApiKey": "",
+			"xaiApiKey": "",
+			"openrouterApiKey": "",
+			"apiService": "chatgpt",
+			"selectedModel": "gpt-6.3-astra",
+			"customModel": "",
+			"serviceModels": "",
+			"systemPrompt": "",
+			"promptTemplate": "",
+			"imagePrompt": "",
+			"chatgptAuthMode": "auto",
+			"chatgptHostId": "",
+			"antigravityCliPath": "",
+			"codexCliPath": "",
+			"maxTokens": 2048,
+			"temperature": 0.7,
+			"reasoningEffort": "low",
+			"requestTimeout": 60,
+			"read_response": True,
+			"cleanMarkdown": True,
+			"useClipboardFallback": True,
+			"speakOnCopy": False,
+			"cleanMarkdownOnCopy": False,
+			"beepWhileWaiting": False,
+		}
+		plugin = ga.GlobalPlugin()
+		fakeScreen = imageCapture.CapturedImage(b"\x89PNG\r\n\x1a\nscreen", "image/png", "full screen (Settings)", 1920, 1080)
+		sentArgs = {}
+
+		def _fakeSend(conversation, prompt, question, mode, window=None, images=None, windowTitle=None, progressMessage=None):
+			sentArgs["serviceId"] = conversation.serviceId
+			sentArgs["modelId"] = conversation.modelInfo["id"]
+			sentArgs["prompt"] = prompt
+			sentArgs["images"] = images
+			sentArgs["windowTitle"] = windowTitle
+			sentArgs["progressMessage"] = progressMessage
+			return True
+
+		with mock.patch.object(imageCapture, "captureFullScreen", return_value=fakeScreen), \
+			mock.patch.object(plugin, "_send", side_effect=_fakeSend):
+			plugin.startScreenRequest(ga.MODE_WINDOW)
+
+		self.assertEqual(sentArgs["serviceId"], "chatgpt")
+		self.assertEqual(sentArgs["modelId"], "gpt-6.3-astra")
+		self.assertEqual(len(sentArgs["images"]), 1)
+		self.assertIn("entire computer screen", sentArgs["prompt"])
+		self.assertIn("full screen (Settings)", sentArgs["prompt"])
+		self.assertEqual(sentArgs["windowTitle"], "Screen description")
+		self.assertIn("screen", sentArgs["progressMessage"].lower())
 		plugin.terminate()
 
 
