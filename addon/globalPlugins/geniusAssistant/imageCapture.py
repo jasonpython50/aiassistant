@@ -65,6 +65,21 @@ IMAGE_EXTENSIONS = frozenset({
 	".jfif",
 })
 
+#: Audio file extensions supported for transcription/summary (including WhatsApp voice notes).
+AUDIO_EXTENSIONS = frozenset({
+	".mp3",
+	".wav",
+	".ogg",
+	".opus",
+	".m4a",
+	".flac",
+	".aac",
+	".webm",
+})
+
+#: DWM attribute for extended frame bounds (excludes invisible Win10/11 drop shadows).
+_DWMWA_EXTENDED_FRAME_BOUNDS = 9
+
 #: Maximum edge length sent to vision models. Keeps uploads fast while keeping
 #: small screenshots and text inside images crisp and legible.
 MAX_IMAGE_DIMENSION = 2048
@@ -182,6 +197,48 @@ class CapturedImage:
 			"width": self.width,
 			"height": self.height,
 		}
+
+
+class CapturedAudio:
+	"""Container for an encoded audio file ready for multimodal audio models."""
+
+	def __init__(
+		self,
+		data: bytes,
+		mimeType: str,
+		audioFormat: str,
+		sourceLabel: str = "",
+	):
+		self.data = data
+		self.mimeType = mimeType
+		self.audioFormat = audioFormat
+		self.sourceLabel = sourceLabel
+
+	def toBase64(self) -> str:
+		return base64.b64encode(self.data).decode("ascii")
+
+	def toAttachmentDict(self) -> dict:
+		return {
+			"mimeType": self.mimeType,
+			"format": self.audioFormat,
+			"data": self.toBase64(),
+			"sourceLabel": self.sourceLabel,
+		}
+
+
+def _mimeAndFormatForAudio(ext: str) -> Tuple[str, str]:
+	ext = ext.lower()
+	mapping = {
+		".mp3": ("audio/mpeg", "mp3"),
+		".wav": ("audio/wav", "wav"),
+		".ogg": ("audio/ogg", "ogg"),
+		".opus": ("audio/ogg", "ogg"),
+		".m4a": ("audio/mp4", "m4a"),
+		".flac": ("audio/flac", "flac"),
+		".aac": ("audio/aac", "aac"),
+		".webm": ("audio/webm", "webm"),
+	}
+	return mapping.get(ext, ("audio/mpeg", "mp3"))
 
 
 def _mimeForExtension(ext: str) -> str:
@@ -379,17 +436,15 @@ def _isSmallChromeControl(obj: Any, loc: Tuple[int, int, int, int]) -> bool:
 	return False
 
 
-def _tryGetFocusedImageFilePath(focus: Any) -> Optional[str]:
-	"""Return a local image file path if focus is on an image file in Explorer."""
-	# 1. Direct path exposed in object value or name (some file managers / dialogs).
+def _tryGetFocusedFilePath(focus: Any, allowedExtensions: frozenset) -> Optional[str]:
+	"""Return a local file path matching ``allowedExtensions`` if focused in Explorer/Desktop."""
 	for attr in ("value", "name"):
 		candidate = str(_safeAttr(focus, attr, "") or "").strip().strip('"')
 		if candidate and os.path.isfile(candidate):
 			_, ext = os.path.splitext(candidate)
-			if ext.lower() in IMAGE_EXTENSIONS:
+			if ext.lower() in allowedExtensions:
 				return candidate
 
-	# 2. Windows File Explorer / Desktop via Shell.Application COM.
 	appName = _getAppName(focus)
 	if appName != "explorer":
 		return None
@@ -416,19 +471,18 @@ def _tryGetFocusedImageFilePath(focus: Any) -> Optional[str]:
 			path = getattr(focusedItem, "Path", "") if focusedItem else ""
 			if path and os.path.isfile(path):
 				_, ext = os.path.splitext(path)
-				if ext.lower() in IMAGE_EXTENSIONS:
+				if ext.lower() in allowedExtensions:
 					return path
 			selected = doc.SelectedItems()
 			if selected and selected.Count == 1:
 				selPath = getattr(selected.Item(0), "Path", "")
 				if selPath and os.path.isfile(selPath):
 					_, ext = os.path.splitext(selPath)
-					if ext.lower() in IMAGE_EXTENSIONS:
+					if ext.lower() in allowedExtensions:
 						return selPath
 	except Exception:
 		log.debugWarning("AI Assistant: Shell.Application lookup failed", exc_info=True)
 
-	# 3. Desktop icons (Progman / WorkerW) when Explorer window list didn't match.
 	if focusName:
 		for folder in (
 			os.path.join(os.path.expanduser("~"), "Desktop"),
@@ -439,14 +493,23 @@ def _tryGetFocusedImageFilePath(focus: Any) -> Optional[str]:
 			direct = os.path.join(folder, focusName)
 			if os.path.isfile(direct):
 				_, ext = os.path.splitext(direct)
-				if ext.lower() in IMAGE_EXTENSIONS:
+				if ext.lower() in allowedExtensions:
 					return direct
-			# Windows often hides file extensions in the display name.
-			for ext in IMAGE_EXTENSIONS:
+			for ext in allowedExtensions:
 				withExt = direct + ext
 				if os.path.isfile(withExt):
 					return withExt
 	return None
+
+
+def _tryGetFocusedImageFilePath(focus: Any) -> Optional[str]:
+	"""Return a local image file path if focus is on an image file in Explorer."""
+	return _tryGetFocusedFilePath(focus, IMAGE_EXTENSIONS)
+
+
+def _tryGetFocusedAudioFilePath(focus: Any) -> Optional[str]:
+	"""Return a local audio file path if focus is on an audio file in Explorer."""
+	return _tryGetFocusedFilePath(focus, AUDIO_EXTENSIONS)
 
 
 def _getBrowseModeObject(focus: Any) -> Optional[Any]:
@@ -764,3 +827,110 @@ def captureFullScreen() -> CapturedImage:
 		raise ImageCaptureError("Could not determine the screen dimensions to capture.")
 	label = "full screen ({0})".format(fgTitle) if fgTitle else "full screen"
 	return captureScreenRect(rect, sourceLabel=label)
+
+
+def _getWindowRect(hwnd: Optional[int]) -> Optional[Tuple[int, int, int, int]]:
+	"""Return ``(left, top, width, height)`` for a Win32 window handle."""
+	if not hwnd:
+		return None
+	rect = _WinRect()
+	try:
+		dwmapi = ctypes.windll.dwmapi
+		hr = dwmapi.DwmGetWindowAttribute(
+			ctypes.c_void_p(hwnd),
+			ctypes.c_ulong(_DWMWA_EXTENDED_FRAME_BOUNDS),
+			ctypes.byref(rect),
+			ctypes.c_ulong(ctypes.sizeof(rect)),
+		)
+		if hr == 0:
+			w = int(rect.right - rect.left)
+			h = int(rect.bottom - rect.top)
+			if w >= MIN_CAPTURE_DIMENSION and h >= MIN_CAPTURE_DIMENSION:
+				return (int(rect.left), int(rect.top), w, h)
+	except Exception:
+		pass
+	try:
+		user32 = ctypes.windll.user32
+		if user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rect)):
+			w = int(rect.right - rect.left)
+			h = int(rect.bottom - rect.top)
+			if w >= MIN_CAPTURE_DIMENSION and h >= MIN_CAPTURE_DIMENSION:
+				return (int(rect.left), int(rect.top), w, h)
+	except Exception:
+		pass
+	return None
+
+
+def captureActiveWindow() -> CapturedImage:
+	"""Capture only the foreground window without desktop or taskbar clutter."""
+	fg = api.getForegroundObject() if api else None
+	fgHwnd = _safeAttr(fg, "windowHandle")
+	fgTitle = str(_safeAttr(fg, "name", "") or "").strip()
+	if not fgHwnd:
+		try:
+			fgHwnd = int(ctypes.windll.user32.GetForegroundWindow())
+		except Exception:
+			fgHwnd = None
+	rect = _getWindowRect(fgHwnd)
+	if rect is None and fg is not None:
+		rect = _getObjectLocation(fg)
+	if rect is None:
+		raise ImageCaptureError("Could not determine the active window dimensions to capture.")
+	label = "active window ({0})".format(fgTitle) if fgTitle else "active window"
+	return captureScreenRect(rect, sourceLabel=label)
+
+
+def loadAudioFromFile(path: str) -> CapturedAudio:
+	"""Read a local audio file for transcription and summarization."""
+	if not path or not os.path.isfile(path):
+		raise ImageCaptureError("The audio file could not be found.")
+	size = os.path.getsize(path)
+	if size <= 0:
+		raise ImageCaptureError("The audio file is empty.")
+	if size > MAX_FILE_BYTES:
+		raise ImageCaptureError("The audio file is larger than 25 megabytes.")
+	_, ext = os.path.splitext(path)
+	if ext.lower() not in AUDIO_EXTENSIONS:
+		raise ImageCaptureError("This file type is not a supported audio format.")
+	mime, fmt = _mimeAndFormatForAudio(ext)
+	with open(path, "rb") as handle:
+		raw = handle.read()
+	if not raw:
+		raise ImageCaptureError("The audio file could not be read.")
+	return CapturedAudio(raw, mime, fmt, sourceLabel=os.path.basename(path))
+
+
+def tryCaptureFocusedAudio(allowClipboardFallback: bool = False) -> Optional[CapturedAudio]:
+	"""Return a ``CapturedAudio`` if focus (or optionally clipboard) is an audio file."""
+	focus = api.getFocusObject() if api else None
+	if focus is not None:
+		audioPath = _tryGetFocusedAudioFilePath(focus)
+		if audioPath:
+			return loadAudioFromFile(audioPath)
+	if allowClipboardFallback and wx is not None:
+		clipboard = wx.TheClipboard
+		if clipboard.Open():
+			try:
+				if clipboard.IsSupported(wx.DataFormat(wx.DF_FILENAME)):
+					fileData = wx.FileDataObject()
+					if clipboard.GetData(fileData):
+						for path in fileData.GetFilenames():
+							_, ext = os.path.splitext(path)
+							if ext.lower() in AUDIO_EXTENSIONS and os.path.isfile(path):
+								return loadAudioFromFile(path)
+			except Exception:
+				log.debugWarning("AI Assistant: could not read audio file from clipboard", exc_info=True)
+			finally:
+				clipboard.Close()
+	return None
+
+
+def captureFocusedAudio(allowClipboardFallback: bool = True) -> CapturedAudio:
+	"""Capture a focused audio file in File Explorer or clipboard, or raise."""
+	audio = tryCaptureFocusedAudio(allowClipboardFallback=allowClipboardFallback)
+	if audio is not None:
+		return audio
+	raise ImageCaptureError(
+		"No audio file is focused. Focus an MP3, WAV, OGG, OPUS, M4A, or FLAC file "
+		"in File Explorer (or copy one to the clipboard), then try again."
+	)

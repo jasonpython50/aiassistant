@@ -5,18 +5,19 @@
 
 """Send selected text or a focused image to an AI model and read, show or copy the reply.
 
-Four default gestures drive the add-on:
+Five default gestures drive the add-on:
 
 * ``control+shift+k`` sends selected text and shows the reply in a window,
   where follow-up questions can be asked.
 * ``control+shift+l`` sends selected text and copies the reply to the
   clipboard without showing anything.
-* ``control+shift+j`` captures the focused image anywhere on Windows or inside
-  WhatsApp, sends it to a vision model, and shows the description in a window
-  where follow-up questions about the image can be asked.
-* ``control+shift+alt+j`` captures the entire screen, sends it to a vision
-  model, and shows the screen description in a window where follow-up
-  questions can be asked.
+* ``control+shift+j`` describes the focused image (or transcribes a focused
+  audio file). Press twice quickly to describe the entire screen, or three
+  times quickly to describe the active window only.
+* ``control+shift+alt+j`` describes the entire screen directly.
+* ``control+shift+alt+k`` opens the Quick Actions menu (prompt presets, OCR,
+  ask about image/screen, active window, compare screen changes, switch model,
+  session history, and audio transcription).
 
 Every network and CLI call happens on a background thread. Everything that
 touches NVDA or wx is marshalled back onto the main thread with
@@ -48,7 +49,7 @@ import wx
 from gui import guiHelper, settingsDialogs
 from logHandler import log
 
-from . import imageCapture, planAuth
+from . import features, imageCapture, planAuth, streaming
 
 try:
 	# Installs the gettext lookup as _ in this module's globals.
@@ -123,6 +124,9 @@ CONFIG_SPEC = {
 	"systemPrompt": 'string(default="")',
 	"promptTemplate": 'string(default="")',
 	"imagePrompt": 'string(default="")',
+	"customPresets": 'string(default="")',
+	"visionService": 'string(default="")',
+	"visionModel": 'string(default="")',
 	"chatgptAuthMode": 'option("auto", "oauth", "codex", default="auto")',
 	"chatgptHostId": 'string(default="")',
 	"antigravityCliPath": 'string(default="")',
@@ -132,6 +136,7 @@ CONFIG_SPEC = {
 	"reasoningEffort": 'option("low", "medium", "high", "xhigh", default="low")',
 	"requestTimeout": "integer(default=60, min=10, max=300)",
 	"read_response": "boolean(default=True)",
+	"streamResponses": "boolean(default=True)",
 	"cleanMarkdown": "boolean(default=True)",
 	"useClipboardFallback": "boolean(default=True)",
 	"speakOnCopy": "boolean(default=False)",
@@ -1139,6 +1144,50 @@ def postJson(url: str, headers: Dict[str, str], payload: Dict[str, Any], timeout
 	return response
 
 
+def postStream(
+	url: str,
+	headers: Dict[str, str],
+	payload: Dict[str, Any],
+	timeout: int,
+	parser: Callable,
+	onDelta: Optional[Callable[[str], None]] = None,
+	isCancelled: Optional[Callable[[], bool]] = None,
+) -> Dict[str, Any]:
+	"""POST ``payload`` and parse an SSE stream via ``parser``."""
+	body = json.dumps(payload).encode("utf-8")
+	requestHeaders = dict(headers)
+	requestHeaders.setdefault("Content-Type", "application/json")
+	requestHeaders["Accept"] = "text/event-stream"
+	requestHeaders["User-Agent"] = USER_AGENT
+	request = urllib.request.Request(url, data=body, headers=requestHeaders, method="POST")
+	try:
+		with urllib.request.urlopen(request, timeout=timeout) as response:
+			return parser(response, onDelta=onDelta, isCancelled=isCancelled)
+	except InterruptedError:
+		raise AiAssistantError(_("Request cancelled."))
+	except urllib.error.HTTPError as e:
+		try:
+			detail = e.read().decode("utf-8", "replace")
+		except Exception:
+			detail = ""
+		_raiseForHttpError(e.code, _extractErrorMessage(detail) if detail else "")
+	except (socket.timeout, TimeoutError):
+		raise AiAssistantError(
+			_("The request timed out. Try a longer timeout in settings, or a shorter selection.")
+		)
+	except urllib.error.URLError as e:
+		reason = getattr(e, "reason", e)
+		if isinstance(reason, (socket.timeout, TimeoutError)):
+			raise AiAssistantError(
+				_("The request timed out. Try a longer timeout in settings, or a shorter selection.")
+			)
+		raise AiAssistantError(
+			_("Could not reach the AI service. Check your internet connection. {reason}").format(
+				reason=reason
+			)
+		)
+
+
 def getJson(url: str, headers: Dict[str, str], timeout: int) -> Any:
 	"""GET ``url`` and return the decoded reply."""
 	request = urllib.request.Request(url, headers=dict(headers), method="GET")
@@ -1182,14 +1231,19 @@ def _readChatCompletion(response: Dict[str, Any]) -> str:
 	return content
 
 
+def _hasAudioAttachment(messages: List[Dict[str, Any]]) -> bool:
+	return any(bool(m.get("audio")) for m in messages)
+
+
 def _openAiMessages(systemPrompt: str, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-	"""Format text and multimodal messages in OpenAI chat completions shape."""
+	"""Format text, image and audio messages in OpenAI chat completions shape."""
 	result: List[Dict[str, Any]] = []
 	if systemPrompt:
 		result.append({"role": "system", "content": systemPrompt})
 	for message in messages:
 		images = message.get("images") or []
-		if not images:
+		audio = message.get("audio") or []
+		if not images and not audio:
 			result.append({"role": message["role"], "content": message["content"]})
 			continue
 		contentParts: List[Dict[str, Any]] = []
@@ -1202,6 +1256,15 @@ def _openAiMessages(systemPrompt: str, messages: List[Dict[str, Any]]) -> List[D
 					"type": "image_url",
 					"image_url": {"url": "data:{0};base64,{1}".format(mime, img["data"])},
 				})
+		for clip in audio:
+			if isinstance(clip, dict) and clip.get("data"):
+				contentParts.append({
+					"type": "input_audio",
+					"input_audio": {
+						"data": clip["data"],
+						"format": clip.get("format") or "mp3",
+					},
+				})
 		result.append({"role": message["role"], "content": contentParts})
 	return result
 
@@ -1213,6 +1276,8 @@ def callOpenAiCompatible(
 	systemPrompt: str,
 	messages: List[Dict[str, Any]],
 	settings: Dict[str, Any],
+	isCancelled: Optional[Callable[[], bool]] = None,
+	onDelta: Optional[Callable[[str], None]] = None,
 ) -> str:
 	"""Call any service that speaks the OpenAI chat completions protocol."""
 	payload: Dict[str, Any] = {
@@ -1226,12 +1291,31 @@ def callOpenAiCompatible(
 		effort = resolveEffort(modelInfo, settings["reasoningEffort"])
 		if effort:
 			payload["reasoning_effort"] = effort
-	response = postJson(
-		url,
-		{"Authorization": "Bearer {0}".format(apiKey)},
-		payload,
-		settings["requestTimeout"],
-	)
+	headers = {"Authorization": "Bearer {0}".format(apiKey)}
+	if onDelta is not None:
+		payload["stream"] = True
+		streamed = postStream(
+			url,
+			headers,
+			payload,
+			settings["requestTimeout"],
+			streaming.parseOpenAiChatSseStream,
+			onDelta=onDelta,
+			isCancelled=isCancelled,
+		)
+		if streamed["error"]:
+			raise AiAssistantError(_withDetail(
+				_("The AI service could not answer."),
+				_extractErrorMessage({"error": streamed["error"]}),
+			))
+		if streamed["text"]:
+			return streamed["text"]
+		if streamed["finishReason"] == "length":
+			raise AiAssistantError(
+				_("The answer was cut off before any text was produced. Raise the maximum response length.")
+			)
+		raise AiAssistantError(_("The AI service returned an empty answer."))
+	response = postJson(url, headers, payload, settings["requestTimeout"])
 	return _readChatCompletion(response)
 
 
@@ -1241,6 +1325,8 @@ def callOpenRouter(
 	systemPrompt: str,
 	messages: List[Dict[str, Any]],
 	settings: Dict[str, Any],
+	isCancelled: Optional[Callable[[], bool]] = None,
+	onDelta: Optional[Callable[[str], None]] = None,
 ) -> str:
 	"""Call OpenRouter, which relays the request to the model's own provider."""
 	payload: Dict[str, Any] = {
@@ -1254,21 +1340,47 @@ def callOpenRouter(
 		effort = resolveEffort(modelInfo, settings["reasoningEffort"])
 		if effort:
 			payload["reasoning"] = {"effort": effort, "exclude": True}
-	response = postJson(
-		OPENROUTER_CHAT_URL,
-		{
-			"Authorization": "Bearer {0}".format(apiKey),
-			"HTTP-Referer": ADDON_URL,
-			"X-Title": "Genius AI Assistant for NVDA",
-		},
-		payload,
-		settings["requestTimeout"],
-	)
+	headers = {
+		"Authorization": "Bearer {0}".format(apiKey),
+		"HTTP-Referer": ADDON_URL,
+		"X-Title": "Genius AI Assistant for NVDA",
+	}
+	if onDelta is not None:
+		payload["stream"] = True
+		streamed = postStream(
+			OPENROUTER_CHAT_URL,
+			headers,
+			payload,
+			settings["requestTimeout"],
+			streaming.parseOpenAiChatSseStream,
+			onDelta=onDelta,
+			isCancelled=isCancelled,
+		)
+		if streamed["error"]:
+			raise AiAssistantError(_withDetail(
+				_("The AI service could not answer."),
+				_extractErrorMessage({"error": streamed["error"]}),
+			))
+		if streamed["text"]:
+			return streamed["text"]
+		if streamed["finishReason"] == "length":
+			raise AiAssistantError(
+				_("The answer was cut off before any text was produced. Raise the maximum response length.")
+			)
+		raise AiAssistantError(_("The AI service returned an empty answer."))
+	response = postJson(OPENROUTER_CHAT_URL, headers, payload, settings["requestTimeout"])
 	return _readChatCompletion(response)
 
 
 def _anthropicMessages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 	"""Format text and image messages for Anthropic's messages API."""
+	if _hasAudioAttachment(messages):
+		raise AiAssistantError(
+			_(
+				"Anthropic does not accept audio files directly. Switch to Google Antigravity, "
+				"Google Gemini, ChatGPT plan (gpt-6.3-astra), OpenAI, or OpenRouter for audio."
+			)
+		)
 	formatted: List[Dict[str, Any]] = []
 	for message in messages:
 		images = message.get("images") or []
@@ -1298,6 +1410,8 @@ def callAnthropic(
 	systemPrompt: str,
 	messages: List[Dict[str, Any]],
 	settings: Dict[str, Any],
+	isCancelled: Optional[Callable[[], bool]] = None,
+	onDelta: Optional[Callable[[str], None]] = None,
 ) -> str:
 	"""Call the Anthropic messages API."""
 	payload: Dict[str, Any] = {
@@ -1313,12 +1427,33 @@ def callAnthropic(
 		effort = resolveEffort(modelInfo, settings["reasoningEffort"])
 		if effort:
 			payload["output_config"] = {"effort": effort}
-	response = postJson(
-		"https://api.anthropic.com/v1/messages",
-		{"x-api-key": apiKey, "anthropic-version": "2023-06-01"},
-		payload,
-		settings["requestTimeout"],
-	)
+	headers = {"x-api-key": apiKey, "anthropic-version": "2023-06-01"}
+	if onDelta is not None:
+		payload["stream"] = True
+		streamed = postStream(
+			"https://api.anthropic.com/v1/messages",
+			headers,
+			payload,
+			settings["requestTimeout"],
+			streaming.parseAnthropicSseStream,
+			onDelta=onDelta,
+			isCancelled=isCancelled,
+		)
+		if streamed["error"]:
+			raise AiAssistantError(_withDetail(
+				_("The AI service could not answer."),
+				_extractErrorMessage({"error": streamed["error"]}),
+			))
+		if streamed["stopReason"] == "refusal":
+			raise AiAssistantError(_("The model declined to answer this request."))
+		if streamed["text"]:
+			return streamed["text"]
+		if streamed["stopReason"] == "max_tokens":
+			raise AiAssistantError(
+				_("The answer was cut off before any text was produced. Raise the maximum response length.")
+			)
+		raise AiAssistantError(_("The AI service returned an empty answer."))
+	response = postJson("https://api.anthropic.com/v1/messages", headers, payload, settings["requestTimeout"])
 	if response.get("stop_reason") == "refusal":
 		raise AiAssistantError(_("The model declined to answer this request."))
 	blocks = response.get("content") or []
@@ -1339,7 +1474,7 @@ def callAnthropic(
 
 
 def _geminiContents(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-	"""Format text and image messages for Gemini generateContent."""
+	"""Format text, image and audio messages for Gemini generateContent."""
 	contents: List[Dict[str, Any]] = []
 	for message in messages:
 		parts: List[Dict[str, Any]] = []
@@ -1351,6 +1486,14 @@ def _geminiContents(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 					"inline_data": {
 						"mime_type": img.get("mimeType") or "image/png",
 						"data": img["data"],
+					}
+				})
+		for clip in message.get("audio") or ():
+			if isinstance(clip, dict) and clip.get("data"):
+				parts.append({
+					"inline_data": {
+						"mime_type": clip.get("mimeType") or "audio/mpeg",
+						"data": clip["data"],
 					}
 				})
 		contents.append({
@@ -1366,8 +1509,10 @@ def callGemini(
 	systemPrompt: str,
 	messages: List[Dict[str, Any]],
 	settings: Dict[str, Any],
+	isCancelled: Optional[Callable[[], bool]] = None,
+	onDelta: Optional[Callable[[str], None]] = None,
 ) -> str:
-	"""Call the Google Gemini generateContent endpoint."""
+	"""Call the Google Gemini generateContent or streamGenerateContent endpoint."""
 	generationConfig: Dict[str, Any] = {
 		"temperature": settings["temperature"],
 		"maxOutputTokens": resolveOutputTokens(modelInfo, settings["maxTokens"]),
@@ -1382,10 +1527,36 @@ def callGemini(
 	}
 	if systemPrompt:
 		payload["systemInstruction"] = {"parts": [{"text": systemPrompt}]}
-	url = "https://generativelanguage.googleapis.com/v1beta/models/{0}:generateContent".format(
-		urllib.parse.quote(modelInfo["id"], safe="")
-	)
-	response = postJson(url, {"x-goog-api-key": apiKey}, payload, settings["requestTimeout"])
+	quotedModel = urllib.parse.quote(modelInfo["id"], safe="")
+	headers = {"x-goog-api-key": apiKey}
+	if onDelta is not None:
+		streamUrl = "https://generativelanguage.googleapis.com/v1beta/models/{0}:streamGenerateContent?alt=sse".format(
+			quotedModel
+		)
+		streamed = postStream(
+			streamUrl,
+			headers,
+			payload,
+			settings["requestTimeout"],
+			streaming.parseGeminiSseStream,
+			onDelta=onDelta,
+			isCancelled=isCancelled,
+		)
+		if streamed["blockReason"]:
+			raise AiAssistantError(
+				_("Google blocked this request. Reason: {reason}").format(reason=streamed["blockReason"])
+			)
+		if streamed["text"]:
+			return streamed["text"]
+		if streamed["finishReason"] == "SAFETY":
+			raise AiAssistantError(_("Google blocked the answer for safety reasons."))
+		if streamed["finishReason"] == "MAX_TOKENS":
+			raise AiAssistantError(
+				_("The answer was cut off before any text was produced. Raise the maximum response length.")
+			)
+		raise AiAssistantError(_("The AI service returned an empty answer."))
+	url = "https://generativelanguage.googleapis.com/v1beta/models/{0}:generateContent".format(quotedModel)
+	response = postJson(url, headers, payload, settings["requestTimeout"])
 	feedback = response.get("promptFeedback") or {}
 	if feedback.get("blockReason"):
 		raise AiAssistantError(
@@ -1419,6 +1590,13 @@ def callCohere(
 	settings: Dict[str, Any],
 ) -> str:
 	"""Call the Cohere version 2 chat API."""
+	if _hasAudioAttachment(messages):
+		raise AiAssistantError(
+			_(
+				"Cohere does not accept audio files directly. Switch to Google Antigravity, "
+				"Google Gemini, ChatGPT plan (gpt-6.3-astra), OpenAI, or OpenRouter for audio."
+			)
+		)
 	payload = {
 		"model": modelInfo["id"],
 		"messages": _openAiMessages(systemPrompt, messages),
@@ -1452,6 +1630,7 @@ def callAntigravity(
 	messages: List[Dict[str, Any]],
 	settings: Dict[str, Any],
 	isCancelled: Optional[Callable[[], bool]] = None,
+	onDelta: Optional[Callable[[str], None]] = None,
 ) -> str:
 	"""Call the user's Google Antigravity plan via official ``agy acp``."""
 	effort = resolveEffort(modelInfo, settings["reasoningEffort"])
@@ -1464,6 +1643,7 @@ def callAntigravity(
 			timeout=settings["requestTimeout"],
 			configuredPath=settings.get("antigravityCliPath") or "",
 			isCancelled=isCancelled,
+			onDelta=onDelta,
 		)
 	except planAuth.PlanAuthError as e:
 		raise AiAssistantError(str(e))
@@ -1475,6 +1655,7 @@ def callChatGpt(
 	messages: List[Dict[str, Any]],
 	settings: Dict[str, Any],
 	isCancelled: Optional[Callable[[], bool]] = None,
+	onDelta: Optional[Callable[[str], None]] = None,
 ) -> str:
 	"""Call the user's ChatGPT plan via Sign in with ChatGPT OAuth or Codex CLI."""
 	effort = resolveEffort(modelInfo, settings["reasoningEffort"])
@@ -1489,6 +1670,7 @@ def callChatGpt(
 			timeout=settings["requestTimeout"],
 			codexPath=settings.get("codexCliPath") or "",
 			isCancelled=isCancelled,
+			onDelta=onDelta,
 		)
 	except planAuth.PlanAuthError as e:
 		raise AiAssistantError(str(e))
@@ -1502,6 +1684,7 @@ def requestCompletion(
 	messages: List[Dict[str, Any]],
 	settings: Dict[str, Any],
 	isCancelled: Optional[Callable[[], bool]] = None,
+	onDelta: Optional[Callable[[str], None]] = None,
 ) -> str:
 	"""Dispatch one text or multimodal completion request to the configured provider."""
 	if serviceId == "openai":
@@ -1512,9 +1695,13 @@ def requestCompletion(
 			systemPrompt,
 			messages,
 			settings,
+			isCancelled=isCancelled,
+			onDelta=onDelta,
 		)
 	if serviceId == "chatgpt":
-		return callChatGpt(modelInfo, systemPrompt, messages, settings, isCancelled=isCancelled)
+		return callChatGpt(
+			modelInfo, systemPrompt, messages, settings, isCancelled=isCancelled, onDelta=onDelta
+		)
 	if serviceId == "xai":
 		return callOpenAiCompatible(
 			"https://api.x.ai/v1/chat/completions",
@@ -1523,15 +1710,25 @@ def requestCompletion(
 			systemPrompt,
 			messages,
 			settings,
+			isCancelled=isCancelled,
+			onDelta=onDelta,
 		)
 	if serviceId == "openrouter":
-		return callOpenRouter(apiKey, modelInfo, systemPrompt, messages, settings)
+		return callOpenRouter(
+			apiKey, modelInfo, systemPrompt, messages, settings, isCancelled=isCancelled, onDelta=onDelta
+		)
 	if serviceId == "anthropic":
-		return callAnthropic(apiKey, modelInfo, systemPrompt, messages, settings)
+		return callAnthropic(
+			apiKey, modelInfo, systemPrompt, messages, settings, isCancelled=isCancelled, onDelta=onDelta
+		)
 	if serviceId == "gemini":
-		return callGemini(apiKey, modelInfo, systemPrompt, messages, settings)
+		return callGemini(
+			apiKey, modelInfo, systemPrompt, messages, settings, isCancelled=isCancelled, onDelta=onDelta
+		)
 	if serviceId == "antigravity":
-		return callAntigravity(modelInfo, systemPrompt, messages, settings, isCancelled=isCancelled)
+		return callAntigravity(
+			modelInfo, systemPrompt, messages, settings, isCancelled=isCancelled, onDelta=onDelta
+		)
 	if serviceId == "cohere":
 		return callCohere(apiKey, modelInfo, systemPrompt, messages, settings)
 	raise AiAssistantError(_("No AI service is configured."))
@@ -1594,14 +1791,18 @@ class ResponseWindow(wx.Frame):
 		buttons = wx.BoxSizer(wx.HORIZONTAL)
 		self.copyButton = wx.Button(panel, label=_("&Copy answer to clipboard"))
 		self.copyButton.Bind(wx.EVT_BUTTON, self.onCopy)
+		self.saveButton = wx.Button(panel, label=_("Sa&ve transcript..."))
+		self.saveButton.Bind(wx.EVT_BUTTON, self.onSaveTranscript)
 		self.closeButton = wx.Button(panel, wx.ID_CLOSE, label=_("Cl&ose"))
 		self.closeButton.Bind(wx.EVT_BUTTON, lambda evt: self.Close())
 		buttons.Add(self.copyButton, flag=wx.RIGHT, border=8)
+		buttons.Add(self.saveButton, flag=wx.RIGHT, border=8)
 		buttons.Add(self.closeButton)
 		sizer.Add(buttons, flag=wx.ALL | wx.ALIGN_RIGHT, border=8)
 		panel.SetSizer(sizer)
 		self.Bind(wx.EVT_CHAR_HOOK, self.onCharHook)
 		self.Bind(wx.EVT_CLOSE, self.onClose)
+		self._streamAnswerStart: Optional[int] = None
 		self.outputCtrl.SetInsertionPoint(0)
 		self.Centre()
 		self.Show()
@@ -1629,6 +1830,34 @@ class ResponseWindow(wx.Frame):
 		)
 		copyToClipboard(toCopy)
 
+	def onSaveTranscript(self, event):
+		dialog = wx.FileDialog(
+			self,
+			message=_("Save AI transcript"),
+			defaultFile="ai-response.txt",
+			wildcard=_("Text files (*.txt)|*.txt|All files (*.*)|*.*"),
+			style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
+		)
+		try:
+			if dialog.ShowModal() != wx.ID_OK:
+				return
+			path = dialog.GetPath()
+		finally:
+			dialog.Destroy()
+		content = features.formatTranscriptForSave(
+			self.GetTitle(),
+			self.conversation.modelInfo["id"],
+			self.outputCtrl.GetValue(),
+		)
+		try:
+			with open(path, "w", encoding="utf-8") as handle:
+				handle.write(content)
+		except Exception as e:
+			log.error("AI Assistant: could not save transcript", exc_info=True)
+			ui.message(_("Could not save transcript. {error}").format(error=e))
+			return
+		ui.message(_("Transcript saved to {filename}.").format(filename=os.path.basename(path)))
+
 	def onSend(self, event):
 		question = self.followUpEdit.GetValue().strip()
 		if not question:
@@ -1637,6 +1866,32 @@ class ResponseWindow(wx.Frame):
 			return
 		if self._onFollowUp(self, question):
 			self.followUpEdit.SetValue("")
+
+	def beginStreamTurn(self, question: Optional[str] = None):
+		"""Prepare the output box to receive streamed chunks for a new or follow-up turn."""
+		if question:
+			heading = _("You asked: {question}").format(question=question)
+			self.outputCtrl.AppendText("\n\n{0}\n\n".format(heading))
+		self._streamAnswerStart = self.outputCtrl.GetLastPosition()
+
+	def appendStreamChunk(self, chunk: str):
+		"""Append one live chunk during streaming."""
+		if not chunk:
+			return
+		if self._streamAnswerStart is None:
+			self._streamAnswerStart = self.outputCtrl.GetLastPosition()
+		self.outputCtrl.AppendText(chunk)
+
+	def finishStreamTurn(self, finalAnswer: str):
+		"""Replace the streamed turn slice with the cleaned final answer and position caret."""
+		self.latestAnswer = finalAnswer
+		start = self._streamAnswerStart if self._streamAnswerStart is not None else 0
+		end = self.outputCtrl.GetLastPosition()
+		self.outputCtrl.Replace(start, end, finalAnswer)
+		self._streamAnswerStart = None
+		self.outputCtrl.SetFocus()
+		self.outputCtrl.SetInsertionPoint(start)
+		self.outputCtrl.ShowPosition(start)
 
 	def appendAnswer(self, question: str, answer: str):
 		"""Add a follow-up and its answer, and move the caret to the answer."""
@@ -1651,6 +1906,119 @@ class ResponseWindow(wx.Frame):
 
 	def onClose(self, event):
 		self.Destroy()
+
+
+class QuickModelDialog(wx.Dialog):
+	"""Lightweight dialog to switch text or vision service and model on the fly."""
+
+	def __init__(self, parent: wx.Window, conf):
+		super(QuickModelDialog, self).__init__(
+			parent,
+			title=_("Switch AI service and model"),
+			size=(520, 260),
+			style=wx.DEFAULT_DIALOG_STYLE,
+		)
+		self._conf = conf
+		self._serviceModels = loadServiceModels(conf)
+		sizer = wx.BoxSizer(wx.VERTICAL)
+		helper = guiHelper.BoxSizerHelper(self, sizer=sizer)
+
+		self.targetChoice = helper.addLabeledControl(
+			_("&Apply to:"),
+			wx.Choice,
+			choices=[
+				_("Text and default service"),
+				_("Images, screen and audio (vision service)"),
+			],
+		)
+		self.targetChoice.SetSelection(0)
+		self.targetChoice.Bind(wx.EVT_CHOICE, self.onTargetChange)
+
+		self.serviceChoice = helper.addLabeledControl(
+			_("AI &service:"),
+			wx.Choice,
+			choices=[],
+		)
+		self.serviceChoice.Bind(wx.EVT_CHOICE, self.onServiceChange)
+
+		self.modelChoice = helper.addLabeledControl(
+			_("&Model:"),
+			wx.Choice,
+			choices=[],
+		)
+
+		btnSizer = self.CreateButtonSizer(wx.OK | wx.CANCEL)
+		if btnSizer:
+			sizer.Add(btnSizer, flag=wx.ALL | wx.ALIGN_RIGHT, border=8)
+		self.SetSizerAndFit(sizer)
+		self._serviceKeys: List[str] = []
+		self._modelIds: List[str] = []
+		self._reloadForTarget()
+		self.CentreOnParent()
+		self.serviceChoice.SetFocus()
+
+	def _isVisionTarget(self) -> bool:
+		return self.targetChoice.GetSelection() == 1
+
+	def _reloadForTarget(self):
+		if self._isVisionTarget():
+			self._serviceKeys = [""] + list(PROVIDER_ORDER)
+			labels = [_("Same as text service")] + [PROVIDERS[k]["label"] for k in PROVIDER_ORDER]
+			current = self._conf["visionService"] if self._conf["visionService"] in PROVIDER_ORDER else ""
+		else:
+			self._serviceKeys = list(PROVIDER_ORDER)
+			labels = [PROVIDERS[k]["label"] for k in PROVIDER_ORDER]
+			current = self._conf["apiService"] if self._conf["apiService"] in PROVIDER_ORDER else "openai"
+		self.serviceChoice.Set(labels)
+		self.serviceChoice.SetSelection(self._serviceKeys.index(current))
+		self._reloadModels()
+
+	def _reloadModels(self):
+		idx = self.serviceChoice.GetSelection()
+		serviceKey = self._serviceKeys[idx] if 0 <= idx < len(self._serviceKeys) else ""
+		if not serviceKey:
+			self._modelIds = []
+			self.modelChoice.Set([_("Uses the main text model")])
+			self.modelChoice.SetSelection(0)
+			self.modelChoice.Enable(False)
+			return
+		self.modelChoice.Enable(True)
+		self._modelIds = getModelIds(serviceKey)
+		self.modelChoice.Set(self._modelIds)
+		if self._isVisionTarget():
+			saved = self._conf["visionModel"]
+		else:
+			saved = (self._serviceModels.get(serviceKey) or {}).get("model") or self._conf["selectedModel"]
+		if self._modelIds:
+			self.modelChoice.SetSelection(self._modelIds.index(saved) if saved in self._modelIds else 0)
+
+	def onTargetChange(self, event):
+		self._reloadForTarget()
+
+	def onServiceChange(self, event):
+		self._reloadModels()
+
+	def applySelection(self) -> str:
+		idx = self.serviceChoice.GetSelection()
+		serviceKey = self._serviceKeys[idx] if 0 <= idx < len(self._serviceKeys) else ""
+		mIdx = self.modelChoice.GetSelection()
+		modelId = self._modelIds[mIdx] if 0 <= mIdx < len(self._modelIds) else ""
+		if self._isVisionTarget():
+			self._conf["visionService"] = serviceKey
+			self._conf["visionModel"] = modelId if serviceKey else ""
+			if not serviceKey:
+				return _("Vision commands now use the same service and model as text.")
+			return _("Vision model set to {model} on {service}.").format(
+				model=modelId, service=PROVIDERS[serviceKey]["label"]
+			)
+		self._conf["apiService"] = serviceKey
+		self._conf["selectedModel"] = modelId
+		self._conf["customModel"] = ""
+		self._serviceModels[serviceKey] = {"model": modelId, "custom": ""}
+		self._conf["serviceModels"] = json.dumps(self._serviceModels, sort_keys=True)
+		return _("Active model set to {model} on {service}.").format(
+			model=modelId, service=PROVIDERS[serviceKey]["label"]
+		)
 
 
 class TextDialog(wx.Dialog):
@@ -1794,6 +2162,7 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			"released after this version of the add-on. It applies only to the service chosen above."
 		))
 
+		self._makeVisionModelControls(helper, conf)
 		self._makePlanAccountControls(helper, conf)
 		self._makeApiKeyControls(helper, conf)
 		self._makePromptControls(helper, conf)
@@ -1818,6 +2187,64 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 				control.SetAccessible(_DescribedAccessible(control, text))
 			except Exception:
 				log.debugWarning("AI Assistant: could not set an accessible description", exc_info=True)
+
+	def _makeVisionModelControls(self, helper, conf):
+		"""Build optional separate service/model selectors for image, screen and audio tasks."""
+		visSizer = wx.StaticBoxSizer(
+			wx.VERTICAL, self, label=_("Separate model for images, screen and audio (optional)")
+		)
+		visBox = visSizer.GetStaticBox()
+		visHelper = guiHelper.BoxSizerHelper(visBox, sizer=visSizer)
+		helper.addItem(visSizer, flag=wx.EXPAND)
+
+		self._visionServiceKeys = [""] + list(PROVIDER_ORDER)
+		self._visionModelIds: List[str] = []
+		visServiceLabel = _("&Vision service (images, screen, OCR and audio):")
+		self.visionServiceChoice = visHelper.addLabeledControl(
+			visServiceLabel,
+			wx.Choice,
+			choices=[_("Same as main AI service")] + [PROVIDERS[k]["label"] for k in PROVIDER_ORDER],
+		)
+		savedVisService = conf["visionService"] if conf["visionService"] in PROVIDER_ORDER else ""
+		self.visionServiceChoice.SetSelection(self._visionServiceKeys.index(savedVisService))
+		self.visionServiceChoice.Bind(wx.EVT_CHOICE, self.onVisionServiceChange)
+		self._explain(self.visionServiceChoice, visServiceLabel, _(
+			"Optionally use a faster or specialized service for image descriptions, full-screen "
+			"descriptions, OCR and audio transcription while keeping another service for text."
+		))
+
+		visModelLabel = _("Vision m&odel:")
+		self.visionModelChoice = visHelper.addLabeledControl(visModelLabel, wx.Choice, choices=[])
+		self._explain(self.visionModelChoice, visModelLabel, _(
+			"The model used for images, screen and audio when a separate vision service is selected."
+		))
+		self._refreshVisionModels(conf["visionModel"])
+
+	def _getSelectedVisionService(self) -> str:
+		idx = self.visionServiceChoice.GetSelection()
+		if 0 <= idx < len(self._visionServiceKeys):
+			return self._visionServiceKeys[idx]
+		return ""
+
+	def _refreshVisionModels(self, preferredModel: str = ""):
+		serviceId = self._getSelectedVisionService()
+		if not serviceId:
+			self._visionModelIds = []
+			self.visionModelChoice.Set([_("Uses the main model above")])
+			self.visionModelChoice.SetSelection(0)
+			self.visionModelChoice.Enable(False)
+			return
+		self.visionModelChoice.Enable(True)
+		self._visionModelIds = getModelIds(serviceId)
+		self.visionModelChoice.Set(self._visionModelIds)
+		if self._visionModelIds:
+			self.visionModelChoice.SetSelection(
+				self._visionModelIds.index(preferredModel) if preferredModel in self._visionModelIds else 0
+			)
+
+	def onVisionServiceChange(self, event):
+		self._refreshVisionModels()
+		event.Skip()
 
 	def _makePlanAccountControls(self, helper, conf):
 		"""Build sign-in controls for Google Antigravity and ChatGPT plans."""
@@ -2107,6 +2534,19 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			"people, objects, colors and layout."
 		))
 
+		presetsLabel = _("Custom prompt presets (one per line as Name | Prompt with {text}):")
+		self.customPresetsEdit = promptHelper.addLabeledControl(
+			presetsLabel,
+			wx.TextCtrl,
+			style=wx.TE_MULTILINE,
+			size=(-1, 80),
+		)
+		self.customPresetsEdit.SetValue(conf["customPresets"])
+		self._explain(self.customPresetsEdit, presetsLabel, _(
+			"Add your own reusable actions to the Prompt Presets menu, one per line. Example: "
+			"Bullet summary | Summarize in 3 short bullets: {text}."
+		))
+
 	def _makeGenerationControls(self, helper, conf):
 		"""Build the numeric controls that shape the answer."""
 		tokensLabel = _("Maximum response &length in tokens (a token is about three quarters of a word):")
@@ -2182,6 +2622,14 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			_("&Read the response aloud"),
 			conf["read_response"],
 			_("Speaks the answer as soon as it arrives, as well as showing it in the window."),
+		)
+		self.streamResponsesCheckbox = addCheckBox(
+			_("S&tream answers live as they arrive"),
+			conf["streamResponses"],
+			_(
+				"Shows and speaks answers sentence by sentence as the AI writes them, rather than "
+				"waiting for the entire reply to finish."
+			),
 		)
 		self.cleanMarkdownCheckbox = addCheckBox(
 			_("Remove &markdown formatting from the displayed and spoken response"),
@@ -2318,6 +2766,13 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 		if self.getSelectedService() == serviceId:
 			self._rememberShownService()
 			self.refreshModels()
+		if self._getSelectedVisionService() == serviceId:
+			curVisModel = (
+				self._visionModelIds[self.visionModelChoice.GetSelection()]
+				if 0 <= self.visionModelChoice.GetSelection() < len(self._visionModelIds)
+				else ""
+			)
+			self._refreshVisionModels(curVisModel)
 		if announce:
 			ui.message(
 				_("{count} models loaded. They are now in the model list.").format(count=count)
@@ -2362,6 +2817,13 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 		conf["systemPrompt"] = self.systemPromptEdit.GetValue().strip()
 		conf["promptTemplate"] = self.promptTemplateEdit.GetValue().strip()
 		conf["imagePrompt"] = self.imagePromptEdit.GetValue().strip()
+		conf["customPresets"] = self.customPresetsEdit.GetValue().strip()
+		visService = self._getSelectedVisionService()
+		conf["visionService"] = visService
+		visIdx = self.visionModelChoice.GetSelection()
+		conf["visionModel"] = (
+			self._visionModelIds[visIdx] if visService and 0 <= visIdx < len(self._visionModelIds) else ""
+		)
 		conf["maxTokens"] = self.maxTokensEdit.GetValue()
 		conf["temperature"] = self.temperatureSlider.GetValue() / 100.0
 		effortIndex = self.effortChoice.GetSelection()
@@ -2370,6 +2832,7 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 		)
 		conf["requestTimeout"] = self.timeoutEdit.GetValue()
 		conf["read_response"] = self.readResponseCheckbox.IsChecked()
+		conf["streamResponses"] = self.streamResponsesCheckbox.IsChecked()
 		conf["cleanMarkdown"] = self.cleanMarkdownCheckbox.IsChecked()
 		conf["cleanMarkdownOnCopy"] = self.cleanMarkdownOnCopyCheckbox.IsChecked()
 		conf["useClipboardFallback"] = self.clipboardFallbackCheckbox.IsChecked()
@@ -2393,6 +2856,10 @@ MODE_COPY = "copy"
 MODE_FOLLOW_UP = "followUp"
 
 
+#: Delay in milliseconds to distinguish single, double, and triple presses of Control+Shift+J.
+_MULTI_PRESS_DELAY_MS = 350
+
+
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	"""Wires the gestures, the settings panel and the request thread together."""
 
@@ -2404,6 +2871,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._activeToken: Optional[int] = None
 		self._tokenCounter = 0
 		self._lastResponse = ""
+		self._history = features.SessionHistory(maxItems=15)
+		self._lastScreenSnapshot: Optional[imageCapture.CapturedImage] = None
+		self._visionPressTimer = None
+		self._streamWindows: Dict[int, ResponseWindow] = {}
+		self._streamBuffers: Dict[int, streaming.SentenceSpeechBuffer] = {}
+		self._streamSpokenCount: Dict[int, int] = {}
 		self._beeper = _ProgressBeeper()
 		self._panelRegistered = False
 		if not globalVars.appArgs.secure:
@@ -2412,6 +2885,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def terminate(self):
 		self._activeToken = None
+		self._cancelVisionPressTimer()
 		try:
 			self._beeper.Stop()
 		except Exception:
@@ -2423,6 +2897,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				pass
 			self._panelRegistered = False
 		super(GlobalPlugin, self).terminate()
+
+	def _cancelVisionPressTimer(self):
+		if self._visionPressTimer is not None:
+			try:
+				self._visionPressTimer.Stop()
+			except Exception:
+				pass
+			self._visionPressTimer = None
 
 	@scriptHandler.script(
 		description=_("Sends the selected text to the AI model and shows the response in a window"),
@@ -2445,14 +2927,24 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	@scriptHandler.script(
 		description=_(
-			"Describes the image that has focus anywhere on your computer or in WhatsApp "
-			"and shows the description in a window"
+			"Describes the focused image (or transcribes a focused audio file). "
+			"Press twice quickly for the entire screen, or three times for the active window"
 		),
 		gesture="kb:control+shift+j",
 		category=SCRIPT_CATEGORY,
 	)
 	def script_describeFocusedImage(self, gesture):
-		self.startImageRequest(MODE_WINDOW)
+		repeats = scriptHandler.getLastScriptRepeatCount() if hasattr(scriptHandler, "getLastScriptRepeatCount") else 0
+		self._cancelVisionPressTimer()
+		if repeats >= 2:
+			self.startActiveWindowRequest(MODE_WINDOW)
+			return
+		action = self.startScreenRequest if repeats == 1 else self.startImageOrAudioRequest
+		self._visionPressTimer = wx.CallLater(_MULTI_PRESS_DELAY_MS, self._runDeferredVision, action)
+
+	def _runDeferredVision(self, action: Callable[[str], None]):
+		self._visionPressTimer = None
+		action(MODE_WINDOW)
 
 	@scriptHandler.script(
 		description=_(
@@ -2465,9 +2957,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.startImageRequest(MODE_COPY)
 
 	@scriptHandler.script(
-		description=_(
-			"Describes the entire screen and shows the description in a window"
-		),
+		description=_("Describes the entire screen and shows the description in a window"),
 		gesture="kb:control+shift+alt+j",
 		category=SCRIPT_CATEGORY,
 	)
@@ -2476,13 +2966,107 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	@scriptHandler.script(
 		description=_(
-			"Describes the entire screen and copies the description to the clipboard "
-			"without showing it"
+			"Describes the entire screen and copies the description to the clipboard without showing it"
 		),
 		category=SCRIPT_CATEGORY,
 	)
 	def script_describeScreenAndCopy(self, gesture):
 		self.startScreenRequest(MODE_COPY)
+
+	@scriptHandler.script(
+		description=_("Describes only the active application window and shows the description in a window"),
+		category=SCRIPT_CATEGORY,
+	)
+	def script_describeActiveWindow(self, gesture):
+		self.startActiveWindowRequest(MODE_WINDOW)
+
+	@scriptHandler.script(
+		description=_(
+			"Describes only the active application window and copies the description to the clipboard"
+		),
+		category=SCRIPT_CATEGORY,
+	)
+	def script_describeActiveWindowAndCopy(self, gesture):
+		self.startActiveWindowRequest(MODE_COPY)
+
+	@scriptHandler.script(
+		description=_("Extracts visible text verbatim (OCR) from the focused image or active window"),
+		category=SCRIPT_CATEGORY,
+	)
+	def script_ocrFocusedImage(self, gesture):
+		self.startOcrRequest(MODE_WINDOW)
+
+	@scriptHandler.script(
+		description=_("Asks a typed question about the focused image"),
+		category=SCRIPT_CATEGORY,
+	)
+	def script_askAboutImage(self, gesture):
+		self.startAskAboutVisual(captureKind="image")
+
+	@scriptHandler.script(
+		description=_("Asks a typed question about the entire screen"),
+		category=SCRIPT_CATEGORY,
+	)
+	def script_askAboutScreen(self, gesture):
+		self.startAskAboutVisual(captureKind="screen")
+
+	@scriptHandler.script(
+		description=_("Compares the current screen with the previous screen capture to report what changed"),
+		category=SCRIPT_CATEGORY,
+	)
+	def script_compareScreenChanges(self, gesture):
+		self.startScreenDiffRequest(MODE_WINDOW)
+
+	@scriptHandler.script(
+		description=_("Transcribes and summarizes the focused audio file or voice note"),
+		category=SCRIPT_CATEGORY,
+	)
+	def script_transcribeFocusedAudio(self, gesture):
+		self.startAudioRequest(MODE_WINDOW)
+
+	@scriptHandler.script(
+		description=_("Opens the Prompt Presets menu to run a preset task on the selected text"),
+		category=SCRIPT_CATEGORY,
+	)
+	def script_promptPresetsMenu(self, gesture):
+		self.openPromptPresetsMenu()
+
+	@scriptHandler.script(
+		description=_("Opens the Quick Actions menu for presets, OCR, visual questions, models and history"),
+		gesture="kb:control+shift+alt+k",
+		category=SCRIPT_CATEGORY,
+	)
+	def script_quickActionsMenu(self, gesture):
+		self.openQuickActionsMenu()
+
+	@scriptHandler.script(
+		description=_("Opens a quick dialog to switch the active text or vision AI model"),
+		category=SCRIPT_CATEGORY,
+	)
+	def script_quickModelSwitcher(self, gesture):
+		wx.CallAfter(self._showQuickModelSwitcher)
+
+	@scriptHandler.script(
+		description=_("Reopens the most recent AI response window and its follow-up conversation"),
+		category=SCRIPT_CATEGORY,
+	)
+	def script_reopenLastResponse(self, gesture):
+		entry = self._history.latest()
+		if entry is None:
+			ui.message(_("There is no AI response from this session to reopen yet."))
+			return
+		wx.CallAfter(self._openHistoryEntry, entry)
+
+	@scriptHandler.script(
+		description=_("Opens a list of recent AI answers from this session so you can reopen one"),
+		category=SCRIPT_CATEGORY,
+	)
+	def script_conversationHistory(self, gesture):
+		entries = self._history.items()
+		if not entries:
+			ui.message(_("No AI responses have been recorded in this session yet."))
+			return
+		wx.CallAfter(self._showHistoryDialog, entries)
 
 	@scriptHandler.script(
 		description=_(
@@ -2511,7 +3095,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if self._activeToken is None:
 			ui.message(_("No AI request is in progress."))
 			return
+		oldToken = self._activeToken
 		self._activeToken = None
+		self._cleanupStreamState(oldToken)
 		self._beeper.Stop()
 		ui.message(_("Request cancelled."))
 
@@ -2566,6 +3152,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			"reasoningEffort": conf["reasoningEffort"],
 			"requestTimeout": conf["requestTimeout"],
 			"readResponse": conf["read_response"],
+			"streamResponses": conf.get("streamResponses", True),
 			"cleanMarkdown": conf["cleanMarkdown"],
 			"cleanMarkdownOnCopy": conf["cleanMarkdownOnCopy"],
 			"speakOnCopy": conf["speakOnCopy"],
@@ -2593,10 +3180,19 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			)
 		)
 
-	def _newConversation(self) -> Optional[Conversation]:
+	def _newConversation(self, forVision: bool = False) -> Optional[Conversation]:
 		"""Check the service, credentials and model, and start a conversation."""
 		conf = config.conf[CONFIG_SECTION]
-		serviceId = conf["apiService"] if conf["apiService"] in PROVIDERS else "openai"
+		visConf = conf.get("visionService", "")
+		visService = visConf if forVision and visConf in PROVIDERS else ""
+		if visService:
+			serviceId = visService
+			customModel = ""
+			modelId = (conf.get("visionModel", "") or "").strip()
+		else:
+			serviceId = conf["apiService"] if conf["apiService"] in PROVIDERS else "openai"
+			customModel = (conf["customModel"] or "").strip()
+			modelId = customModel or conf["selectedModel"]
 		provider = getProvider(serviceId)
 		apiKey = ""
 		if not isPlanProvider(serviceId):
@@ -2608,8 +3204,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					)
 				)
 				return None
-		customModel = (conf["customModel"] or "").strip()
-		modelId = customModel or conf["selectedModel"]
 		available = getModelIds(serviceId)
 		if not modelId or (serviceId == "chatgpt" and not customModel and modelId not in available):
 			modelId = available[0]
@@ -2627,17 +3221,31 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if len(text) > MAX_INPUT_CHARACTERS:
 			self._reportTooLong()
 			return
-		conversation = self._newConversation()
+		conversation = self._newConversation(forVision=False)
 		if conversation is None:
 			return
 		prompt = buildPrompt(conversation.settings["promptTemplate"], text)
 		self._send(conversation, prompt, prompt, mode)
 
+	def startImageOrAudioRequest(self, mode: str):
+		"""Auto-transcribe if focused on an audio file, otherwise describe the focused image."""
+		if self._isBusy():
+			return
+		try:
+			audio = imageCapture.tryCaptureFocusedAudio(allowClipboardFallback=False)
+		except imageCapture.ImageCaptureError as e:
+			ui.message(str(e))
+			return
+		if audio is not None:
+			self._sendCapturedAudio(audio, mode)
+			return
+		self.startImageRequest(mode)
+
 	def startImageRequest(self, mode: str):
 		"""Capture the focused image on the main thread, then describe it in a worker."""
 		if self._isBusy():
 			return
-		conversation = self._newConversation()
+		conversation = self._newConversation(forVision=True)
 		if conversation is None:
 			return
 		conf = config.conf[CONFIG_SECTION]
@@ -2667,7 +3275,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		"""Capture the entire active screen on the main thread, then describe it."""
 		if self._isBusy():
 			return
-		conversation = self._newConversation()
+		conversation = self._newConversation(forVision=True)
 		if conversation is None:
 			return
 		try:
@@ -2680,6 +3288,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			ui.message(_("Could not capture the screen. {error}").format(error=e))
 			return
 
+		self._lastScreenSnapshot = captured
 		prompt = buildScreenPrompt(conversation.settings["imagePrompt"], captured.sourceLabel)
 		self._send(
 			conversation,
@@ -2690,6 +3299,475 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			windowTitle=_("Screen description"),
 			progressMessage=_("Describing the screen with {model}, please wait."),
 		)
+
+	def startActiveWindowRequest(self, mode: str):
+		"""Capture only the foreground window, then describe it."""
+		if self._isBusy():
+			return
+		conversation = self._newConversation(forVision=True)
+		if conversation is None:
+			return
+		try:
+			captured = imageCapture.captureActiveWindow()
+		except imageCapture.ImageCaptureError as e:
+			ui.message(str(e))
+			return
+		except Exception as e:
+			log.error("AI Assistant: active window capture failed", exc_info=True)
+			ui.message(_("Could not capture the active window. {error}").format(error=e))
+			return
+
+		custom = (conversation.settings["imagePrompt"] or "").strip()
+		base = custom or features.DEFAULT_WINDOW_PROMPT
+		prompt = "{0}\n\nWindow context: {1}".format(base, captured.sourceLabel) if captured.sourceLabel else base
+		self._send(
+			conversation,
+			prompt,
+			_("Describe active window"),
+			mode,
+			images=[captured.toAttachmentDict()],
+			windowTitle=_("Active window description"),
+			progressMessage=_("Describing the active window with {model}, please wait."),
+		)
+
+	def startOcrRequest(self, mode: str):
+		"""Extract verbatim text from the focused image, falling back to the active window."""
+		if self._isBusy():
+			return
+		conversation = self._newConversation(forVision=True)
+		if conversation is None:
+			return
+		conf = config.conf[CONFIG_SECTION]
+		try:
+			captured = imageCapture.captureFocusedImage(
+				allowClipboardFallback=conf["useClipboardFallback"]
+			)
+		except imageCapture.ImageCaptureError:
+			try:
+				captured = imageCapture.captureActiveWindow()
+			except Exception as e:
+				ui.message(_("Could not capture an image for text extraction. {error}").format(error=e))
+				return
+		except Exception as e:
+			log.error("AI Assistant: OCR capture failed", exc_info=True)
+			ui.message(_("Could not capture an image for text extraction. {error}").format(error=e))
+			return
+
+		self._send(
+			conversation,
+			features.DEFAULT_OCR_PROMPT,
+			_("Extract text (OCR)"),
+			mode,
+			images=[captured.toAttachmentDict()],
+			windowTitle=_("Extracted text (OCR)"),
+			progressMessage=_("Reading text from image with {model}, please wait."),
+		)
+
+	def startAskAboutVisual(self, captureKind: str = "image"):
+		"""Capture the image or screen BEFORE opening the question prompt dialog."""
+		if self._isBusy():
+			return
+		conversation = self._newConversation(forVision=True)
+		if conversation is None:
+			return
+		conf = config.conf[CONFIG_SECTION]
+		try:
+			if captureKind == "screen":
+				captured = imageCapture.captureFullScreen()
+				self._lastScreenSnapshot = captured
+				dialogPrompt = _("Type your question about the screen:")
+				title = _("Screen answer")
+			else:
+				captured = imageCapture.captureFocusedImage(
+					allowClipboardFallback=conf["useClipboardFallback"]
+				)
+				dialogPrompt = _("Type your question about the focused image:")
+				title = _("Image answer")
+		except imageCapture.ImageCaptureError as e:
+			ui.message(str(e))
+			return
+		except Exception as e:
+			log.error("AI Assistant: visual question capture failed", exc_info=True)
+			ui.message(_("Could not capture image. {error}").format(error=e))
+			return
+		wx.CallAfter(self._askAboutCapturedVisual, conversation, captured, dialogPrompt, title)
+
+	def _askAboutCapturedVisual(
+		self,
+		conversation: Conversation,
+		captured: imageCapture.CapturedImage,
+		dialogPrompt: str,
+		windowTitle: str,
+	):
+		dialog = wx.TextEntryDialog(gui.mainFrame, dialogPrompt, _("Ask about visual"))
+		gui.mainFrame.prePopup()
+		try:
+			result = dialog.ShowModal()
+			question = dialog.GetValue().strip()
+		finally:
+			dialog.Destroy()
+			gui.mainFrame.postPopup()
+		if result != wx.ID_OK or not question:
+			return
+		self._send(
+			conversation,
+			question,
+			question,
+			MODE_WINDOW,
+			images=[captured.toAttachmentDict()],
+			windowTitle=windowTitle,
+			progressMessage=_("Asking {model} about the image, please wait."),
+		)
+
+	def startScreenDiffRequest(self, mode: str):
+		"""Compare the current screen against the previous full-screen capture."""
+		if self._isBusy():
+			return
+		try:
+			current = imageCapture.captureFullScreen()
+		except imageCapture.ImageCaptureError as e:
+			ui.message(str(e))
+			return
+		except Exception as e:
+			log.error("AI Assistant: screen diff capture failed", exc_info=True)
+			ui.message(_("Could not capture the screen. {error}").format(error=e))
+			return
+
+		previous = self._lastScreenSnapshot
+		self._lastScreenSnapshot = current
+		if previous is None:
+			ui.message(
+				_(
+					"Baseline screen snapshot saved. Perform your action, then run Compare screen "
+					"changes again to hear what changed."
+				)
+			)
+			return
+
+		conversation = self._newConversation(forVision=True)
+		if conversation is None:
+			return
+		self._send(
+			conversation,
+			features.DEFAULT_SCREEN_DIFF_PROMPT,
+			_("What changed on screen?"),
+			mode,
+			images=[previous.toAttachmentDict(), current.toAttachmentDict()],
+			windowTitle=_("Screen changes"),
+			progressMessage=_("Comparing screen changes with {model}, please wait."),
+		)
+
+	def startAudioRequest(self, mode: str):
+		"""Capture a focused audio file in Explorer or clipboard, then transcribe/summarize."""
+		if self._isBusy():
+			return
+		conf = config.conf[CONFIG_SECTION]
+		try:
+			audio = imageCapture.captureFocusedAudio(
+				allowClipboardFallback=conf["useClipboardFallback"]
+			)
+		except imageCapture.ImageCaptureError as e:
+			ui.message(str(e))
+			return
+		except Exception as e:
+			log.error("AI Assistant: audio capture failed", exc_info=True)
+			ui.message(_("Could not read the audio file. {error}").format(error=e))
+			return
+		self._sendCapturedAudio(audio, mode)
+
+	def _sendCapturedAudio(self, audio: imageCapture.CapturedAudio, mode: str):
+		conversation = self._newConversation(forVision=True)
+		if conversation is None:
+			return
+		prompt = features.DEFAULT_AUDIO_PROMPT
+		if audio.sourceLabel:
+			prompt = "{0}\n\nFile name: {1}".format(prompt, audio.sourceLabel)
+		self._send(
+			conversation,
+			prompt,
+			_("Transcribe {name}").format(name=audio.sourceLabel or _("audio")),
+			mode,
+			audio=[audio.toAttachmentDict()],
+			windowTitle=_("Audio transcription"),
+			progressMessage=_("Transcribing audio with {model}, please wait."),
+		)
+
+	def openPromptPresetsMenu(self):
+		"""Read selected text before opening the Prompt Presets chooser dialog."""
+		if self._isBusy():
+			return
+		conf = config.conf[CONFIG_SECTION]
+		text = self.getInputText(conf["useClipboardFallback"])
+		if not text:
+			ui.message(_("No text selected. Select some text, then try again."))
+			return
+		if len(text) > MAX_INPUT_CHARACTERS:
+			self._reportTooLong()
+			return
+		conversation = self._newConversation(forVision=False)
+		if conversation is None:
+			return
+		presets = features.getAllPresets(conf["customPresets"])
+		wx.CallAfter(self._showPromptPresetsDialog, conversation, text, presets)
+
+	def _showPromptPresetsDialog(
+		self,
+		conversation: Conversation,
+		text: str,
+		presets: List[Tuple[str, str]],
+	):
+		labels = [name for name, _ in presets]
+		dialog = wx.SingleChoiceDialog(
+			gui.mainFrame,
+			_("Choose a prompt preset to run on the selected text:"),
+			_("AI Prompt Presets"),
+			labels,
+		)
+		gui.mainFrame.prePopup()
+		try:
+			result = dialog.ShowModal()
+			idx = dialog.GetSelection()
+		finally:
+			dialog.Destroy()
+			gui.mainFrame.postPopup()
+		if result != wx.ID_OK or not (0 <= idx < len(presets)):
+			return
+		name, template = presets[idx]
+		prompt = buildPrompt(template, text)
+		self._send(conversation, prompt, name, MODE_WINDOW, windowTitle=name)
+
+	def openQuickActionsMenu(self):
+		"""Snapshot selection/screen context first, then open the Quick Actions menu."""
+		conf = config.conf[CONFIG_SECTION]
+		# Capture current visual/text context before the menu steals focus!
+		snapText = self.getInputText(conf["useClipboardFallback"])
+		snapImage = None
+		snapWindow = None
+		snapScreen = None
+		snapAudio = None
+		try:
+			snapAudio = imageCapture.tryCaptureFocusedAudio(allowClipboardFallback=False)
+		except Exception:
+			pass
+		try:
+			snapImage = imageCapture.captureFocusedImage(allowClipboardFallback=conf["useClipboardFallback"])
+		except Exception:
+			pass
+		try:
+			snapWindow = imageCapture.captureActiveWindow()
+		except Exception:
+			pass
+		try:
+			snapScreen = imageCapture.captureFullScreen()
+		except Exception:
+			pass
+		wx.CallAfter(
+			self._showQuickActionsDialog,
+			snapText,
+			snapImage,
+			snapWindow,
+			snapScreen,
+			snapAudio,
+		)
+
+	def _showQuickActionsDialog(self, snapText, snapImage, snapWindow, snapScreen, snapAudio):
+		actions = [
+			_("Prompt presets for selected text..."),
+			_("Ask a question about the focused image..."),
+			_("Ask a question about the entire screen..."),
+			_("Describe active window only"),
+			_("Describe entire screen"),
+			_("Extract text only (OCR) from focused image or window"),
+			_("Compare screen changes (what changed on screen?)"),
+			_("Transcribe focused audio file"),
+			_("Switch AI service or model..."),
+			_("Reopen last AI response"),
+			_("Session conversation history..."),
+		]
+		dialog = wx.SingleChoiceDialog(
+			gui.mainFrame,
+			_("Choose an AI Assistant action:"),
+			_("Genius AI Assistant Quick Actions"),
+			actions,
+		)
+		gui.mainFrame.prePopup()
+		try:
+			result = dialog.ShowModal()
+			idx = dialog.GetSelection()
+		finally:
+			dialog.Destroy()
+			gui.mainFrame.postPopup()
+		if result != wx.ID_OK or idx < 0:
+			return
+		self._dispatchQuickAction(idx, snapText, snapImage, snapWindow, snapScreen, snapAudio)
+
+	def _dispatchQuickAction(self, idx: int, snapText, snapImage, snapWindow, snapScreen, snapAudio):
+		conf = config.conf[CONFIG_SECTION]
+		if idx == 0:
+			if not snapText:
+				ui.message(_("No text selected. Select some text, then try again."))
+				return
+			conv = self._newConversation(forVision=False)
+			if conv:
+				self._showPromptPresetsDialog(conv, snapText, features.getAllPresets(conf["customPresets"]))
+			return
+		if idx == 1:
+			if snapImage is None:
+				ui.message(_("No focused image was found."))
+				return
+			conv = self._newConversation(forVision=True)
+			if conv:
+				self._askAboutCapturedVisual(
+					conv, snapImage, _("Type your question about the focused image:"), _("Image answer")
+				)
+			return
+		if idx == 2:
+			if snapScreen is None:
+				ui.message(_("Could not capture the screen."))
+				return
+			self._lastScreenSnapshot = snapScreen
+			conv = self._newConversation(forVision=True)
+			if conv:
+				self._askAboutCapturedVisual(
+					conv, snapScreen, _("Type your question about the screen:"), _("Screen answer")
+				)
+			return
+		if idx == 3:
+			if snapWindow is None:
+				ui.message(_("Could not capture the active window."))
+				return
+			conv = self._newConversation(forVision=True)
+			if conv:
+				base = (conv.settings["imagePrompt"] or "").strip() or features.DEFAULT_WINDOW_PROMPT
+				self._send(
+					conv,
+					base,
+					_("Describe active window"),
+					MODE_WINDOW,
+					images=[snapWindow.toAttachmentDict()],
+					windowTitle=_("Active window description"),
+					progressMessage=_("Describing the active window with {model}, please wait."),
+				)
+			return
+		if idx == 4:
+			if snapScreen is None:
+				ui.message(_("Could not capture the screen."))
+				return
+			self._lastScreenSnapshot = snapScreen
+			conv = self._newConversation(forVision=True)
+			if conv:
+				prompt = buildScreenPrompt(conv.settings["imagePrompt"], snapScreen.sourceLabel)
+				self._send(
+					conv,
+					prompt,
+					_("Describe screen"),
+					MODE_WINDOW,
+					images=[snapScreen.toAttachmentDict()],
+					windowTitle=_("Screen description"),
+					progressMessage=_("Describing the screen with {model}, please wait."),
+				)
+			return
+		if idx == 5:
+			target = snapImage or snapWindow
+			if target is None:
+				ui.message(_("Could not capture an image for text extraction."))
+				return
+			conv = self._newConversation(forVision=True)
+			if conv:
+				self._send(
+					conv,
+					features.DEFAULT_OCR_PROMPT,
+					_("Extract text (OCR)"),
+					MODE_WINDOW,
+					images=[target.toAttachmentDict()],
+					windowTitle=_("Extracted text (OCR)"),
+					progressMessage=_("Reading text from image with {model}, please wait."),
+				)
+			return
+		if idx == 6:
+			if snapScreen is None:
+				ui.message(_("Could not capture the screen."))
+				return
+			previous = self._lastScreenSnapshot
+			self._lastScreenSnapshot = snapScreen
+			if previous is None:
+				ui.message(
+					_(
+						"Baseline screen snapshot saved. Perform your action, then run Compare screen "
+						"changes again to hear what changed."
+					)
+				)
+				return
+			conv = self._newConversation(forVision=True)
+			if conv:
+				self._send(
+					conv,
+					features.DEFAULT_SCREEN_DIFF_PROMPT,
+					_("What changed on screen?"),
+					MODE_WINDOW,
+					images=[previous.toAttachmentDict(), snapScreen.toAttachmentDict()],
+					windowTitle=_("Screen changes"),
+					progressMessage=_("Comparing screen changes with {model}, please wait."),
+				)
+			return
+		if idx == 7:
+			if snapAudio is not None:
+				self._sendCapturedAudio(snapAudio, MODE_WINDOW)
+			else:
+				self.startAudioRequest(MODE_WINDOW)
+			return
+		if idx == 8:
+			self._showQuickModelSwitcher()
+			return
+		if idx == 9:
+			entry = self._history.latest()
+			if entry is None:
+				ui.message(_("There is no AI response from this session to reopen yet."))
+			else:
+				self._openHistoryEntry(entry)
+			return
+		if idx == 10:
+			entries = self._history.items()
+			if not entries:
+				ui.message(_("No AI responses have been recorded in this session yet."))
+			else:
+				self._showHistoryDialog(entries)
+
+	def _showQuickModelSwitcher(self):
+		conf = config.conf[CONFIG_SECTION]
+		dialog = QuickModelDialog(gui.mainFrame, conf)
+		gui.mainFrame.prePopup()
+		try:
+			if dialog.ShowModal() == wx.ID_OK:
+				msg = dialog.applySelection()
+				ui.message(msg)
+		finally:
+			dialog.Destroy()
+			gui.mainFrame.postPopup()
+
+	def _openHistoryEntry(self, entry: features.HistoryEntry):
+		try:
+			ResponseWindow(entry.conversation, entry.displayText, self._followUp, entry.title)
+		except Exception:
+			log.error("AI Assistant: could not reopen response window", exc_info=True)
+			ui.browseableMessage(entry.displayText, entry.title)
+
+	def _showHistoryDialog(self, entries: List[features.HistoryEntry]):
+		dialog = wx.SingleChoiceDialog(
+			gui.mainFrame,
+			_("Select a previous AI response from this session to reopen:"),
+			_("AI Assistant Session History"),
+			[e.label() for e in entries],
+		)
+		gui.mainFrame.prePopup()
+		try:
+			result = dialog.ShowModal()
+			idx = dialog.GetSelection()
+		finally:
+			dialog.Destroy()
+			gui.mainFrame.postPopup()
+		if result == wx.ID_OK and 0 <= idx < len(entries):
+			self._openHistoryEntry(entries[idx])
 
 	def _askQuestion(self, conversation: Conversation, text: Optional[str]):
 		"""Show the question dialog, then send the question."""
@@ -2715,6 +3793,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return False
 		return self._send(window.conversation, question, question, MODE_FOLLOW_UP, window)
 
+	def _cleanupStreamState(self, token: int):
+		self._streamWindows.pop(token, None)
+		self._streamBuffers.pop(token, None)
+		self._streamSpokenCount.pop(token, None)
+
 	def _send(
 		self,
 		conversation: Conversation,
@@ -2723,6 +3806,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		mode: str,
 		window: Optional[ResponseWindow] = None,
 		images: Optional[List[Dict[str, Any]]] = None,
+		audio: Optional[List[Dict[str, Any]]] = None,
 		windowTitle: Optional[str] = None,
 		progressMessage: Optional[str] = None,
 	) -> bool:
@@ -2735,6 +3819,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		userMsg: Dict[str, Any] = {"role": "user", "content": prompt}
 		if images:
 			userMsg["images"] = images
+		if audio:
+			userMsg["audio"] = audio
 		messages = conversation.messages + [userMsg]
 		if progressMessage:
 			ui.message(progressMessage.format(model=conversation.modelInfo["id"]))
@@ -2744,19 +3830,68 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					model=conversation.modelInfo["id"]
 				)
 			)
+		elif audio:
+			ui.message(
+				_("Transcribing audio with {model}, please wait.").format(
+					model=conversation.modelInfo["id"]
+				)
+			)
 		else:
 			ui.message(
 				_("Sending to {model}, please wait.").format(model=conversation.modelInfo["id"])
 			)
 		if conversation.settings["beepWhileWaiting"]:
 			self._beeper.Start(BEEP_INTERVAL)
+
+		useStream = bool(conversation.settings.get("streamResponses")) and mode in (
+			MODE_WINDOW,
+			MODE_FOLLOW_UP,
+		)
+		if useStream:
+			cleaner = cleanMarkdown if conversation.settings["cleanMarkdown"] else None
+			self._streamBuffers[token] = streaming.SentenceSpeechBuffer(cleaner=cleaner)
+			self._streamSpokenCount[token] = 0
+			if mode == MODE_FOLLOW_UP and _isAlive(window):
+				window.beginStreamTurn(question)
+				self._streamWindows[token] = window
+
 		threading.Thread(
 			target=self.worker,
-			args=(token, conversation, messages, question, mode, window, windowTitle),
+			args=(token, conversation, messages, question, mode, window, windowTitle, useStream),
 			name="AiAssistantRequest",
 			daemon=True,
 		).start()
 		return True
+
+	def _onStreamDeltaMain(
+		self,
+		token: int,
+		conversation: Conversation,
+		mode: str,
+		windowTitle: Optional[str],
+		delta: str,
+	):
+		"""Handle one streamed chunk on NVDA's main thread."""
+		if token != self._activeToken or not delta:
+			return
+		# Stop progress beeps as soon as live text begins arriving.
+		self._beeper.Stop()
+		win = self._streamWindows.get(token)
+		if win is None and mode == MODE_WINDOW:
+			title = windowTitle or _("AI response")
+			try:
+				win = ResponseWindow(conversation, "", self._followUp, title)
+				win.beginStreamTurn()
+				self._streamWindows[token] = win
+			except Exception:
+				log.debugWarning("AI Assistant: could not open streaming window", exc_info=True)
+		if _isAlive(win):
+			win.appendStreamChunk(delta)
+		buf = self._streamBuffers.get(token)
+		if buf is not None and conversation.settings["readResponse"]:
+			for sentence in buf.feed(delta):
+				self._streamSpokenCount[token] = self._streamSpokenCount.get(token, 0) + 1
+				speech.speakMessage(sentence)
 
 	def worker(
 		self,
@@ -2767,12 +3902,18 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		mode: str,
 		window: Optional[ResponseWindow],
 		windowTitle: Optional[str] = None,
+		useStream: bool = False,
 	):
 		"""Run one request off the main thread and post the outcome back."""
 		try:
 			if conversation.serviceId == "openrouter":
 				conversation.modelInfo = resolveOpenRouterModel(
 					conversation.modelInfo, conversation.settings["requestTimeout"]
+				)
+			onDelta = None
+			if useStream:
+				onDelta = lambda chunk: wx.CallAfter(
+					self._onStreamDeltaMain, token, conversation, mode, windowTitle, chunk
 				)
 			result = requestCompletion(
 				conversation.serviceId,
@@ -2782,10 +3923,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				messages,
 				conversation.settings,
 				isCancelled=lambda: token != self._activeToken,
+				onDelta=onDelta,
 			)
 			outcome = (
 				self.presentResult,
-				(conversation, messages, question, result, mode, window, windowTitle),
+				(token, conversation, messages, question, result, mode, window, windowTitle),
 			)
 		except AiAssistantError as e:
 			log.warning("AI Assistant: {0}".format(e))
@@ -2798,11 +3940,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _deliver(self, token: int, handler: Callable, args: tuple):
 		"""Hand an outcome to ``handler`` unless its request was cancelled."""
 		if token != self._activeToken:
+			self._cleanupStreamState(token)
 			log.debug("AI Assistant: dropping the outcome of a cancelled request")
 			return
 		self._activeToken = None
 		self._beeper.Stop()
-		handler(*args)
+		try:
+			handler(*args)
+		finally:
+			self._cleanupStreamState(token)
 
 	def presentError(self, message: str):
 		"""Speak a failure on the main thread."""
@@ -2810,6 +3956,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def presentResult(
 		self,
+		token: int,
 		conversation: Conversation,
 		messages: List[Dict[str, Any]],
 		question: str,
@@ -2824,26 +3971,82 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._lastResponse = raw
 		conversation.messages = messages + [{"role": "assistant", "content": raw}]
 		readable = tidyWhitespace(cleanMarkdown(raw)) if settings["cleanMarkdown"] else raw
+
+		streamWin = self._streamWindows.get(token)
+		streamBuf = self._streamBuffers.get(token)
+		spokenSentences = self._streamSpokenCount.get(token, 0)
+		title = windowTitle or _("AI response")
+
 		if mode == MODE_FOLLOW_UP:
-			if not _isAlive(window):
+			targetWin = streamWin if _isAlive(streamWin) else window
+			if not _isAlive(targetWin):
 				ui.message(
 					_("The answer arrived after its window was closed. Use the copy last response command.")
 				)
 				return
-			window.appendAnswer(question, readable)
+			if streamWin is not None:
+				targetWin.finishStreamTurn(readable)
+			else:
+				targetWin.appendAnswer(question, readable)
+			self._history.add(
+				features.HistoryEntry(
+					title=targetWin.GetTitle(),
+					questionSummary=question,
+					serviceId=conversation.serviceId,
+					modelId=conversation.modelInfo["id"],
+					conversation=conversation,
+					displayText=targetWin.outputCtrl.GetValue(),
+				)
+			)
 			if settings["readResponse"]:
-				wx.CallLater(150, speech.speakMessage, readable)
+				if streamBuf is not None and spokenSentences > 0:
+					tail = streamBuf.flush()
+					if tail:
+						speech.speakMessage(tail)
+				else:
+					wx.CallLater(150, speech.speakMessage, readable)
 			return
+
 		if mode == MODE_WINDOW:
-			title = windowTitle or _("AI response")
-			try:
-				ResponseWindow(conversation, readable, self._followUp, title)
-			except Exception:
-				log.error("AI Assistant: could not open the response window", exc_info=True)
-				ui.browseableMessage(readable, title)
+			openedWin = None
+			if _isAlive(streamWin):
+				streamWin.finishStreamTurn(readable)
+				openedWin = streamWin
+			else:
+				try:
+					openedWin = ResponseWindow(conversation, readable, self._followUp, title)
+				except Exception:
+					log.error("AI Assistant: could not open the response window", exc_info=True)
+					ui.browseableMessage(readable, title)
+			self._history.add(
+				features.HistoryEntry(
+					title=title,
+					questionSummary=question,
+					serviceId=conversation.serviceId,
+					modelId=conversation.modelInfo["id"],
+					conversation=conversation,
+					displayText=openedWin.outputCtrl.GetValue() if _isAlive(openedWin) else readable,
+				)
+			)
 			if settings["readResponse"]:
-				wx.CallLater(150, speech.speakMessage, readable)
+				if streamBuf is not None and spokenSentences > 0:
+					tail = streamBuf.flush()
+					if tail:
+						speech.speakMessage(tail)
+				else:
+					wx.CallLater(150, speech.speakMessage, readable)
 			return
+
+		self._history.add(
+			features.HistoryEntry(
+				title=title,
+				questionSummary=question,
+				serviceId=conversation.serviceId,
+				modelId=conversation.modelInfo["id"],
+				conversation=conversation,
+				displayText=readable,
+			)
+		)
 		toCopy = (
 			tidyWhitespace(cleanMarkdown(raw)) if settings["cleanMarkdownOnCopy"] else raw
 		)

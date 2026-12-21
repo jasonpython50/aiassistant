@@ -99,7 +99,7 @@ def _installNvdaStubs():
 
 		return _decorator
 
-	_mod("scriptHandler", script=_script)
+	_mod("scriptHandler", script=_script, getLastScriptRepeatCount=lambda: 0)
 	_mod("speech", speakMessage=lambda *a, **kw: None)
 	_mod("textInfos", POSITION_SELECTION="selection", POSITION_CARET="caret")
 	_mod("tones", beep=lambda *a, **kw: None)
@@ -131,7 +131,7 @@ def _installNvdaStubs():
 _installNvdaStubs()
 
 from globalPlugins import geniusAssistant as ga  # noqa: E402
-from globalPlugins.geniusAssistant import imageCapture, planAuth  # noqa: E402
+from globalPlugins.geniusAssistant import features, imageCapture, planAuth, streaming  # noqa: E402
 
 
 class _FakeObj:
@@ -253,6 +253,7 @@ class TestPlanAuthAndVisionPayloads(unittest.TestCase):
 	def test_gestures_and_providers_registered(self):
 		self.assertEqual(ga.GlobalPlugin.script_describeFocusedImage.__script_meta__["gesture"], "kb:control+shift+j")
 		self.assertEqual(ga.GlobalPlugin.script_describeScreen.__script_meta__["gesture"], "kb:control+shift+alt+j")
+		self.assertEqual(ga.GlobalPlugin.script_quickActionsMenu.__script_meta__["gesture"], "kb:control+shift+alt+k")
 		self.assertEqual(ga.GlobalPlugin.script_processWithAI.__script_meta__["gesture"], "kb:control+shift+k")
 		self.assertEqual(ga.GlobalPlugin.script_processAndCopy.__script_meta__["gesture"], "kb:control+shift+l")
 		self.assertIn("antigravity", ga.PROVIDERS)
@@ -643,6 +644,214 @@ class TestPlanAuthAndVisionPayloads(unittest.TestCase):
 		self.assertIn("full screen (Settings)", sentArgs["prompt"])
 		self.assertEqual(sentArgs["windowTitle"], "Screen description")
 		self.assertIn("screen", sentArgs["progressMessage"].lower())
+		plugin.terminate()
+
+
+class TestV29Features(unittest.TestCase):
+	def _baseConf(self, **overrides):
+		cfg = {
+			"openaiApiKey": "sk-test",
+			"anthropicApiKey": "",
+			"geminiApiKey": "gem-test",
+			"cohereApiKey": "",
+			"xaiApiKey": "",
+			"openrouterApiKey": "",
+			"apiService": "chatgpt",
+			"selectedModel": "gpt-6.3-astra",
+			"customModel": "",
+			"serviceModels": "",
+			"systemPrompt": "",
+			"promptTemplate": "",
+			"imagePrompt": "",
+			"customPresets": "TLDR | Give a 2 sentence summary: {text}",
+			"visionService": "",
+			"visionModel": "",
+			"chatgptAuthMode": "auto",
+			"chatgptHostId": "",
+			"antigravityCliPath": "",
+			"codexCliPath": "",
+			"maxTokens": 2048,
+			"temperature": 0.7,
+			"reasoningEffort": "low",
+			"requestTimeout": 60,
+			"read_response": True,
+			"streamResponses": True,
+			"cleanMarkdown": True,
+			"useClipboardFallback": True,
+			"speakOnCopy": False,
+			"cleanMarkdownOnCopy": False,
+			"beepWhileWaiting": False,
+		}
+		cfg.update(overrides)
+		return cfg
+
+	def test_sentence_speech_buffer_and_sse_parsers(self):
+		buf = streaming.SentenceSpeechBuffer(cleaner=ga.cleanMarkdown)
+		self.assertEqual(buf.feed("**Hello** "), [])
+		self.assertEqual(buf.feed("world. Next "), ["Hello world."])
+		self.assertEqual(buf.feed("line!"), [])
+		self.assertEqual(buf.flush(), "Next line!")
+
+		chunks = []
+		oaiRes = streaming.parseOpenAiChatSseStream(
+			[
+				b'data: {"choices":[{"delta":{"content":"Hi "}}]}\n',
+				b'data: {"choices":[{"delta":{"content":"there."},"finish_reason":"stop"}]}\n',
+				b"data: [DONE]\n",
+			],
+			onDelta=chunks.append,
+		)
+		self.assertEqual(oaiRes["text"], "Hi there.")
+		self.assertEqual(chunks, ["Hi ", "there."])
+
+		anthChunks = []
+		anthRes = streaming.parseAnthropicSseStream(
+			[
+				'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hidden"}}\n',
+				'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Answer."}}\n',
+				'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n',
+			],
+			onDelta=anthChunks.append,
+		)
+		self.assertEqual(anthRes["text"], "Answer.")
+		self.assertEqual(anthChunks, ["Answer."])
+
+		gemChunks = []
+		gemRes = streaming.parseGeminiSseStream(
+			[
+				'data: {"candidates":[{"content":{"parts":[{"text":"secret","thought":true},{"text":"Visible."}]}}]}\n',
+			],
+			onDelta=gemChunks.append,
+		)
+		self.assertEqual(gemRes["text"], "Visible.")
+		self.assertEqual(gemChunks, ["Visible."])
+
+	def test_prompt_presets_and_session_history(self):
+		presets = features.getAllPresets("Bullet | Summarize in bullets: {text}\n# comment\nExplain simply | Custom")
+		self.assertEqual(presets[0][0], "Bullet")
+		self.assertEqual(presets[1], ("Explain simply", "Custom"))
+		# Custom "Explain simply" overrides built-in duplicate.
+		names = [n for n, _ in presets]
+		self.assertEqual(names.count("Explain simply"), 1)
+		self.assertIn("Summarize", names)
+
+		hist = features.SessionHistory(maxItems=2)
+		c1 = ga.Conversation("chatgpt", ga.findModel("chatgpt", "gpt-6.3-astra"), "", {})
+		c2 = ga.Conversation("chatgpt", ga.findModel("chatgpt", "gpt-6.3-astra"), "", {})
+		c3 = ga.Conversation("chatgpt", ga.findModel("chatgpt", "gpt-6.3-astra"), "", {})
+		hist.add(features.HistoryEntry("T1", "Q1", "chatgpt", "gpt-6.3-astra", c1, "A1"))
+		hist.add(features.HistoryEntry("T2", "Q2", "chatgpt", "gpt-6.3-astra", c2, "A2"))
+		hist.add(features.HistoryEntry("T3", "Q3", "chatgpt", "gpt-6.3-astra", c3, "A3"))
+		self.assertEqual(len(hist.items()), 2)
+		self.assertEqual(hist.latest().title, "T3")
+		# Updating existing conversation deduplicates in place.
+		hist.add(features.HistoryEntry("T3", "Follow-up", "chatgpt", "gpt-6.3-astra", c3, "A3+"))
+		self.assertEqual(len(hist.items()), 2)
+		self.assertEqual(hist.latest().displayText, "A3+")
+		saved = features.formatTranscriptForSave("Screen", "gpt-6.3-astra", "Hello screen")
+		self.assertIn("Screen (gpt-6.3-astra)", saved)
+		self.assertIn("Hello screen", saved)
+
+	def test_separate_vision_model_routing(self):
+		conf = sys.modules["config"].conf
+		conf[ga.CONFIG_SECTION] = self._baseConf(
+			apiService="chatgpt",
+			selectedModel="gpt-6.3-astra",
+			visionService="antigravity",
+			visionModel="gemini-helium",
+		)
+		plugin = ga.GlobalPlugin()
+		textConv = plugin._newConversation(forVision=False)
+		visConv = plugin._newConversation(forVision=True)
+		self.assertEqual(textConv.serviceId, "chatgpt")
+		self.assertEqual(textConv.modelInfo["id"], "gpt-6.3-astra")
+		self.assertEqual(visConv.serviceId, "antigravity")
+		self.assertEqual(visConv.modelInfo["id"], "gemini-helium")
+		plugin.terminate()
+
+	def test_screen_diff_baseline_then_compare(self):
+		conf = sys.modules["config"].conf
+		conf[ga.CONFIG_SECTION] = self._baseConf()
+		plugin = ga.GlobalPlugin()
+		shot1 = imageCapture.CapturedImage(b"\x89PNG1", "image/png", "full screen", 1280, 720)
+		shot2 = imageCapture.CapturedImage(b"\x89PNG2", "image/png", "full screen", 1280, 720)
+		sent = {}
+
+		def _fakeSend(conversation, prompt, question, mode, window=None, images=None, audio=None, windowTitle=None, progressMessage=None):
+			sent["images"] = images
+			sent["prompt"] = prompt
+			sent["windowTitle"] = windowTitle
+			return True
+
+		with mock.patch.object(imageCapture, "captureFullScreen", side_effect=[shot1, shot2]), \
+			mock.patch.object(plugin, "_send", side_effect=_fakeSend):
+			# First call saves baseline without calling AI.
+			plugin.startScreenDiffRequest(ga.MODE_WINDOW)
+			self.assertEqual(sent, {})
+			self.assertIs(plugin._lastScreenSnapshot, shot1)
+			# Second call compares shot1 and shot2.
+			plugin.startScreenDiffRequest(ga.MODE_WINDOW)
+			self.assertEqual(len(sent["images"]), 2)
+			self.assertIn("BEFORE", sent["prompt"])
+			self.assertEqual(sent["windowTitle"], "Screen changes")
+		plugin.terminate()
+
+	def test_audio_file_capture_and_multimodal_payloads(self):
+		with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
+			tmp.write(b"OggSfake-whatsapp-voice-note")
+			tmpPath = tmp.name
+		try:
+			audio = imageCapture.loadAudioFromFile(tmpPath)
+			self.assertEqual(audio.mimeType, "audio/ogg")
+			self.assertEqual(audio.audioFormat, "ogg")
+			msg = {"role": "user", "content": "Transcribe", "audio": [audio.toAttachmentDict()]}
+			oai = ga._openAiMessages("", [msg])
+			self.assertEqual(oai[0]["content"][1]["type"], "input_audio")
+			gem = ga._geminiContents([msg])
+			self.assertEqual(gem[0]["parts"][1]["inline_data"]["mime_type"], "audio/ogg")
+			resp = planAuth._buildResponsesInput([msg])
+			self.assertEqual(resp[0]["content"][1]["type"], "input_audio")
+			with self.assertRaises(ga.AiAssistantError):
+				ga._anthropicMessages([msg])
+		finally:
+			os.remove(tmpPath)
+
+	def test_multi_press_control_shift_j_routes_correctly(self):
+		conf = sys.modules["config"].conf
+		conf[ga.CONFIG_SECTION] = self._baseConf()
+		plugin = ga.GlobalPlugin()
+		called = []
+		with mock.patch.object(plugin, "startActiveWindowRequest", side_effect=lambda m: called.append(("window", m))), \
+			mock.patch.object(ga.scriptHandler, "getLastScriptRepeatCount", return_value=2):
+			plugin.script_describeFocusedImage(None)
+		self.assertEqual(called, [("window", ga.MODE_WINDOW)])
+
+		with mock.patch.object(plugin, "startScreenRequest", side_effect=lambda m: called.append(("screen", m))), \
+			mock.patch.object(ga.scriptHandler, "getLastScriptRepeatCount", return_value=1):
+			plugin.script_describeFocusedImage(None)
+		self.assertEqual(called[-1], ("screen", ga.MODE_WINDOW))
+		plugin.terminate()
+
+	def test_active_window_capture_and_ocr_fallback(self):
+		conf = sys.modules["config"].conf
+		conf[ga.CONFIG_SECTION] = self._baseConf()
+		plugin = ga.GlobalPlugin()
+		winImg = imageCapture.CapturedImage(b"\x89PNGw", "image/png", "active window (Notepad)", 800, 600)
+		sent = {}
+
+		def _fakeSend(conversation, prompt, question, mode, window=None, images=None, audio=None, windowTitle=None, progressMessage=None):
+			sent["prompt"] = prompt
+			sent["windowTitle"] = windowTitle
+			sent["images"] = images
+			return True
+
+		with mock.patch.object(imageCapture, "captureFocusedImage", side_effect=imageCapture.ImageCaptureError("none")), \
+			mock.patch.object(imageCapture, "captureActiveWindow", return_value=winImg), \
+			mock.patch.object(plugin, "_send", side_effect=_fakeSend):
+			plugin.startOcrRequest(ga.MODE_WINDOW)
+		self.assertIn("verbatim", sent["prompt"].lower())
+		self.assertEqual(sent["windowTitle"], "Extracted text (OCR)")
+		self.assertEqual(len(sent["images"]), 1)
 		plugin.terminate()
 
 

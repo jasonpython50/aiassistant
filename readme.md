@@ -6,8 +6,13 @@ Genius AI Assistant lets you send selected text or focused images to a large lan
 
 ## Features
 
-- Describe the focused image anywhere on your PC or inside WhatsApp with `Control+Shift+J`, including photos in WhatsApp chat bubbles or media viewers, web images in browse mode, image files in File Explorer, desktop icons, and clipboard images
-- Describe the entire screen with `Control+Shift+Alt+J` (including open apps, dialogs, popups, notifications, and visible text), with follow-up questions about what is on screen
+- Describe the focused image anywhere on your PC or inside WhatsApp with `Control+Shift+J` (single press for focused image or focused audio file, double press for entire screen, triple press for active window only)
+- Describe the entire screen directly with `Control+Shift+Alt+J`, or describe only the active window without taskbar/desktop clutter
+- Open the **Quick Actions menu** with `Control+Shift+Alt+K` for instant keyboard access to Prompt Presets, Ask a Question About Image/Screen, Quick OCR (verbatim text extraction), Screen Change Comparison ("What changed on screen?"), Audio Transcription, Quick Model Switcher, and Session History
+- **Live streaming responses**: answers appear and are spoken sentence-by-sentence as they arrive
+- **Separate vision model setting**: use a fast vision model for images, screen, OCR and audio while keeping a deeper model for text, plus a quick model switcher dialog
+- **Session history & transcript export**: reopen your last response window (with full follow-up conversation intact), browse recent session answers, and save transcripts to `.txt` files
+- **Audio file transcription & summary**: focus an `.mp3`, `.wav`, `.ogg`, `.opus`, `.m4a`, or `.flac` file (including exported WhatsApp voice notes) and press `Control+Shift+J` or the dedicated audio command
 - Sign in with subscription plans (no API key needed, fully Terms-of-Service compliant):
     - **Google Antigravity plan**, using the official unmodified Antigravity CLI (`agy`) over Google's official Agent Client Protocol (ACP) and `agy login` sign-in, unlocking Gemini 4 Neon, Gemini 4 Carbon, Gemini Helium and Gemini 4 Hydrogen vision models
     - **ChatGPT plan (Plus, Pro, Team, Enterprise)**, using OpenAI's official "Sign in with ChatGPT" OAuth 2.0 + PKCE flow against the Responses API, with automatic support for the official OpenAI Codex CLI (`codex`) when installed
@@ -40,10 +45,21 @@ Genius AI Assistant lets you send selected text or focused images to a large lan
 | --- | --- |
 | Send the selected text and show the answer in a window | Control+Shift+K |
 | Send the selected text and copy the answer to the clipboard, showing nothing | Control+Shift+L |
-| Describe the focused image anywhere on Windows or inside WhatsApp and show it in a window | Control+Shift+J |
-| Describe the focused image and copy the description to the clipboard, showing nothing | Not assigned |
+| Describe focused image / transcribe focused audio (2x = entire screen, 3x = active window) | Control+Shift+J |
 | Describe the entire screen and show the description in a window | Control+Shift+Alt+J |
-| Describe the entire screen and copy the description to the clipboard, showing nothing | Not assigned |
+| Open the Quick Actions menu (presets, OCR, visual questions, diff, models, history) | Control+Shift+Alt+K |
+| Describe focused image and copy to clipboard | Not assigned |
+| Describe entire screen and copy to clipboard | Not assigned |
+| Describe active window only (window or copy) | Not assigned |
+| Extract visible text verbatim (OCR) from focused image or active window | Not assigned |
+| Ask a typed question about the focused image | Not assigned |
+| Ask a typed question about the entire screen | Not assigned |
+| Compare screen changes ("What changed on screen?") | Not assigned |
+| Transcribe and summarize focused audio file | Not assigned |
+| Open Prompt Presets menu for selected text | Not assigned |
+| Switch AI service or model quickly | Not assigned |
+| Reopen the most recent AI response window | Not assigned |
+| Browse session conversation history | Not assigned |
 | Type a question about the selected text, then show the answer | Not assigned |
 | Cancel the request in progress | Not assigned |
 | Copy the most recent answer to the clipboard again | Not assigned |
@@ -163,6 +179,20 @@ You will need a key from each provider you want to use:
 - **Nothing happens.** Check the NVDA log, in the NVDA menu under Tools, for entries beginning "AI Assistant".
 
 ## Changes
+
+### Version 29.0.0
+
+- **Live Streaming Responses**: Answers from OpenAI, ChatGPT plan, Anthropic, xAI, Google Gemini, Google Antigravity plan, and OpenRouter now stream live into the response window and speak sentence-by-sentence as they arrive (configurable in settings).
+- **Double & Triple-Press `Control+Shift+J`**: Single press describes the focused image (or auto-transcribes a focused audio file), double press describes the entire screen, and triple press describes only the active window.
+- **Quick Actions Menu (`Control+Shift+Alt+K`)**: One keyboard menu for Prompt Presets, Ask about Image/Screen, Active Window, Entire Screen, Quick OCR, Compare Screen Changes, Audio Transcription, Quick Model Switcher, Reopen Last Response, and Session History.
+- **Describe Active Window Only**: Captures just the foreground window (using DWM extended frame bounds without drop shadows or taskbar clutter).
+- **Quick OCR (Extract Text Only)**: Transcribes visible text verbatim from a focused image or active window without extra commentary.
+- **Ask a Question About Image or Screen**: Captures the focused image or full screen first, then prompts for a targeted question.
+- **Compare Screen Changes ("What Changed on Screen?")**: Saves a baseline screenshot and compares the next capture against it to report popups, dialogs, errors, and UI updates.
+- **Prompt Presets Menu & Custom Presets**: Includes 8 built-in presets (*Summarize*, *Proofread*, *Explain simply*, *Draft reply*, *Extract dates/tasks*, *Translate*) plus custom user-defined presets in Settings.
+- **Separate Vision Model & Quick Model Switcher**: Configure an optional separate service/model for images, screen, OCR, and audio, or switch text/vision models on the fly without opening NVDA Settings.
+- **Session History, Reopen Last Response & Save Transcript**: Reopen closed response windows with follow-up history intact, pick from recent answers in the session, and save transcripts to `.txt` files from the response window.
+- **Audio File Transcription & Summary**: Focus an `.mp3`, `.wav`, `.ogg`, `.opus`, `.m4a`, `.flac`, `.aac`, or `.webm` file (including exported WhatsApp voice notes) and press `Control+Shift+J` or the dedicated audio command.
 
 ### Version 28.1.0
 

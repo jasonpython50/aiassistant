@@ -158,6 +158,20 @@ def _formatConversationPrompt(systemPrompt: str, messages: List[Dict[str, Any]])
 	return "\n\n".join(part for part in sections if part).strip()
 
 
+def _collectConversationAudio(messages: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+	"""Collect audio attachments across the conversation, preserving order."""
+	clips: List[Dict[str, str]] = []
+	for msg in messages:
+		for clip in msg.get("audio") or ():
+			if isinstance(clip, dict) and clip.get("data"):
+				clips.append({
+					"mimeType": str(clip.get("mimeType") or "audio/mpeg"),
+					"format": str(clip.get("format") or "mp3"),
+					"data": str(clip["data"]),
+				})
+	return clips
+
+
 def _collectConversationImages(messages: List[Dict[str, Any]]) -> List[Dict[str, str]]:
 	"""Collect image attachments across the conversation, preserving order."""
 	images: List[Dict[str, str]] = []
@@ -410,6 +424,7 @@ def callAntigravityAcp(
 	timeout: int,
 	configuredPath: str = "",
 	isCancelled: Optional[Callable[[], bool]] = None,
+	onDelta: Optional[Callable[[str], None]] = None,
 ) -> str:
 	"""Send a text or multimodal prompt through the official ``agy acp`` server."""
 	exe = findAgyExecutable(configuredPath)
@@ -517,6 +532,8 @@ def callAntigravityAcp(
 						chunk = _extractAcpUpdateText(msg.get("params") or {})
 						if chunk:
 							textChunks.append(chunk)
+							if onDelta is not None:
+								onDelta(chunk)
 					continue
 				# Response to our request.
 				if msg.get("id") == reqId:
@@ -592,6 +609,12 @@ def callAntigravityAcp(
 				"type": "image",
 				"data": img["data"],
 				"mimeType": img["mimeType"],
+			})
+		for clip in _collectConversationAudio(messages):
+			promptBlocks.append({
+				"type": "audio",
+				"data": clip["data"],
+				"mimeType": clip["mimeType"],
 			})
 
 		collected: List[str] = []
@@ -932,12 +955,13 @@ def signOutChatGptOAuth(tokenPath: str) -> None:
 
 
 def _buildResponsesInput(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-	"""Convert conversation messages (with optional images) to Responses API input."""
+	"""Convert conversation messages (with optional images/audio) to Responses API input."""
 	items: List[Dict[str, Any]] = []
 	for msg in messages:
 		role = "assistant" if msg.get("role") == "assistant" else "user"
 		text = str(msg.get("content") or "")
 		images = msg.get("images") or []
+		audio = msg.get("audio") or []
 		if role == "assistant":
 			items.append({
 				"role": "assistant",
@@ -954,15 +978,30 @@ def _buildResponsesInput(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 					"type": "input_image",
 					"image_url": "data:{0};base64,{1}".format(mime, img["data"]),
 				})
+		for clip in audio:
+			if isinstance(clip, dict) and clip.get("data"):
+				content.append({
+					"type": "input_audio",
+					"input_audio": {
+						"data": clip["data"],
+						"format": str(clip.get("format") or "mp3"),
+					},
+				})
 		items.append({"role": "user", "content": content or [{"type": "input_text", "text": ""}]})
 	return items
 
 
-def parseResponsesSseStream(lines) -> str:
+def parseResponsesSseStream(
+	lines,
+	onDelta: Optional[Callable[[str], None]] = None,
+	isCancelled: Optional[Callable[[], bool]] = None,
+) -> str:
 	"""Parse an OpenAI Responses API SSE stream into final output text."""
 	deltas: List[str] = []
 	completedText: List[str] = []
 	for rawLine in lines:
+		if isCancelled and isCancelled():
+			raise PlanAuthError("Request cancelled.")
 		line = rawLine.decode("utf-8", "replace") if isinstance(rawLine, bytes) else str(rawLine)
 		line = line.strip()
 		if not line or not line.startswith("data:"):
@@ -979,8 +1018,10 @@ def parseResponsesSseStream(lines) -> str:
 		eventType = event.get("type")
 		if eventType == "response.output_text.delta":
 			delta = event.get("delta")
-			if isinstance(delta, str):
+			if isinstance(delta, str) and delta:
 				deltas.append(delta)
+				if onDelta is not None:
+					onDelta(delta)
 		elif eventType == "response.failed":
 			respObj = event.get("response") if isinstance(event.get("response"), dict) else {}
 			err = respObj.get("error") if isinstance(respObj.get("error"), dict) else {}
@@ -1014,6 +1055,8 @@ def callChatGptResponses(
 	systemPrompt: str,
 	messages: List[Dict[str, Any]],
 	timeout: int,
+	onDelta: Optional[Callable[[str], None]] = None,
+	isCancelled: Optional[Callable[[], bool]] = None,
 ) -> str:
 	"""Call OpenAI's ``/v1/responses`` endpoint with a Sign in with ChatGPT token."""
 	payload: Dict[str, Any] = {
@@ -1041,7 +1084,7 @@ def callChatGptResponses(
 	)
 	try:
 		with urllib.request.urlopen(req, timeout=timeout) as resp:
-			return parseResponsesSseStream(resp)
+			return parseResponsesSseStream(resp, onDelta=onDelta, isCancelled=isCancelled)
 	except urllib.error.HTTPError as e:
 		try:
 			detail = e.read().decode("utf-8", "replace")
@@ -1433,13 +1476,23 @@ def callChatGptPlan(
 	timeout: int,
 	codexPath: str = "",
 	isCancelled: Optional[Callable[[], bool]] = None,
+	onDelta: Optional[Callable[[str], None]] = None,
 ) -> str:
 	"""Dispatch a ChatGPT plan request via OAuth Responses API or Codex CLI."""
 	record = loadChatGptTokens(tokenPath)
 	hasOAuth = bool(record.get("access_token") or record.get("refresh_token"))
 	if authMode == "oauth" or (authMode == "auto" and hasOAuth):
 		token = getValidChatGptAccessToken(tokenPath, timeout=timeout)
-		return callChatGptResponses(token, modelId, effort, systemPrompt, messages, timeout)
+		return callChatGptResponses(
+			token,
+			modelId,
+			effort,
+			systemPrompt,
+			messages,
+			timeout,
+			onDelta=onDelta,
+			isCancelled=isCancelled,
+		)
 	if authMode == "codex" or (authMode == "auto" and getCodexStatus(codexPath)[0]):
 		return callCodexExec(
 			modelId=modelId,
