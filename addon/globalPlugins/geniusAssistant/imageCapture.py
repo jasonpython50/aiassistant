@@ -1,0 +1,700 @@
+# -*- coding: UTF-8 -*-
+# Genius AI Assistant, a global plugin for NVDA.
+# Copyright (C) 2025-2026 Emmanuel Asamoah
+# This file is covered by the GNU General Public License, version 2 or later.
+
+"""Capture the focused image anywhere on Windows, including inside WhatsApp.
+
+Resolution order:
+1. If focus is on an image file in File Explorer or on the Desktop, read the
+   file directly rather than taking a tiny screenshot of its list icon.
+2. Otherwise locate the best visual NVDA object: the browse mode object at the
+   virtual caret (for web browsers and web-based apps), the navigator object
+   when explicitly positioned on a graphic, or the focused object.
+3. Inside containers such as WhatsApp chat message bubbles or links wrapping an
+   image, inspect descendants (breadth-first, bounded) to find the prominent
+   graphic/image element rather than capturing surrounding chrome. If none is
+   found, capture the focused container itself.
+4. Capture the screen rectangle using ``wx.ScreenDC`` (pure wxPython, no
+   external Pillow/pywin32 dependencies), resize oversized images, and encode
+   to PNG (or JPEG if very large).
+5. When no focused image or valid bounding box exists and clipboard fallback is
+   enabled, fall back to a bitmap or image file on the Windows clipboard.
+"""
+
+import base64
+import ctypes
+import io
+import os
+import time
+from typing import Any, List, Optional, Tuple
+
+from logHandler import log
+
+try:
+	import api
+except Exception:  # pragma: no cover - outside NVDA runtime.
+	api = None  # type: ignore[assignment]
+
+try:
+	import controlTypes
+except Exception:  # pragma: no cover - outside NVDA runtime.
+	controlTypes = None  # type: ignore[assignment]
+
+try:
+	import textInfos
+except Exception:  # pragma: no cover - outside NVDA runtime.
+	textInfos = None  # type: ignore[assignment]
+
+try:
+	import wx
+except Exception:  # pragma: no cover - outside NVDA runtime.
+	wx = None  # type: ignore[assignment]
+
+
+#: Image file extensions accepted when reading directly from disk or clipboard.
+IMAGE_EXTENSIONS = frozenset({
+	".png",
+	".jpg",
+	".jpeg",
+	".webp",
+	".gif",
+	".bmp",
+	".tif",
+	".tiff",
+	".jfif",
+})
+
+#: Maximum edge length sent to vision models. Keeps uploads fast while keeping
+#: small screenshots and text inside images crisp and legible.
+MAX_IMAGE_DIMENSION = 2048
+
+#: Maximum encoded payload size before falling back from PNG to JPEG.
+PNG_SOFT_LIMIT_BYTES = 4 * 1024 * 1024
+
+#: Hard ceiling for local image files read from disk (25 MiB).
+MAX_FILE_BYTES = 25 * 1024 * 1024
+
+#: Minimum pixel dimension for a valid captured screen region.
+MIN_CAPTURE_DIMENSION = 8
+
+#: Minimum pixel dimension for a prominent embedded graphic inside a container.
+MIN_EMBEDDED_GRAPHIC_SIZE = 40
+
+#: UIA ControlType ID for Image controls (UIA_ImageControlTypeId).
+_UIA_IMAGE_CONTROL_TYPE = 50006
+
+#: Keywords in WhatsApp / UIA metadata indicating media/image elements.
+_MEDIA_KEYWORDS = (
+	"image",
+	"photo",
+	"picture",
+	"media",
+	"sticker",
+	"thumbnail",
+	"gif",
+	"attachment",
+	"preview",
+	"graphic",
+)
+
+#: Small UI chrome keywords to avoid treating as the main image in a lightbox.
+_CHROME_KEYWORDS = (
+	"close",
+	"back",
+	"forward",
+	"reply",
+	"react",
+	"download",
+	"save",
+	"delete",
+	"star",
+	"menu",
+	"more",
+	"zoom",
+	"rotate",
+	"mute",
+	"send",
+	"emoji",
+	"search",
+)
+
+#: Win32 GetSystemMetrics constants for the virtual desktop across all monitors.
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
+
+
+class ImageCaptureError(Exception):
+	"""Raised when no usable image can be captured for description."""
+
+
+class CapturedImage:
+	"""Container for an encoded image ready to send to any vision provider."""
+
+	def __init__(
+		self,
+		data: bytes,
+		mimeType: str,
+		sourceLabel: str = "",
+		width: int = 0,
+		height: int = 0,
+	):
+		self.data = data
+		self.mimeType = mimeType
+		self.sourceLabel = sourceLabel
+		self.width = width
+		self.height = height
+
+	def toBase64(self) -> str:
+		return base64.b64encode(self.data).decode("ascii")
+
+	def toDataUrl(self) -> str:
+		return "data:{0};base64,{1}".format(self.mimeType, self.toBase64())
+
+	def toAttachmentDict(self) -> dict:
+		return {
+			"mimeType": self.mimeType,
+			"data": self.toBase64(),
+			"sourceLabel": self.sourceLabel,
+			"width": self.width,
+			"height": self.height,
+		}
+
+
+def _mimeForExtension(ext: str) -> str:
+	ext = ext.lower()
+	if ext in (".jpg", ".jpeg", ".jfif"):
+		return "image/jpeg"
+	if ext == ".webp":
+		return "image/webp"
+	if ext == ".gif":
+		return "image/gif"
+	if ext == ".bmp":
+		return "image/bmp"
+	if ext in (".tif", ".tiff"):
+		return "image/tiff"
+	return "image/png"
+
+
+def _getGraphicRoles() -> set:
+	if controlTypes is None:
+		return set()
+	roleEnum = getattr(controlTypes, "Role", None)
+	names = ("GRAPHIC", "CANVAS", "FIGURE", "DIAGRAM", "IMAGE", "ANIMATION")
+	roles = set()
+	for name in names:
+		if roleEnum is not None and hasattr(roleEnum, name):
+			roles.add(getattr(roleEnum, name))
+		legacy = "ROLE_" + name
+		if hasattr(controlTypes, legacy):
+			roles.add(getattr(controlTypes, legacy))
+	return roles
+
+
+def _getContainerRoles() -> set:
+	if controlTypes is None:
+		return set()
+	roleEnum = getattr(controlTypes, "Role", None)
+	names = ("LISTITEM", "GROUPING", "PANE", "SECTION", "ARTICLE", "LINK", "BUTTON", "TABLECELL", "CUSTOM")
+	roles = set()
+	for name in names:
+		if roleEnum is not None and hasattr(roleEnum, name):
+			roles.add(getattr(roleEnum, name))
+		legacy = "ROLE_" + name
+		if hasattr(controlTypes, legacy):
+			roles.add(getattr(controlTypes, legacy))
+	return roles
+
+
+def _safeAttr(obj: Any, attr: str, default: Any = None) -> Any:
+	try:
+		return getattr(obj, attr, default)
+	except Exception:
+		return default
+
+
+def _getAppName(obj: Any) -> str:
+	appModule = _safeAttr(obj, "appModule")
+	return str(_safeAttr(appModule, "appName", "") or "").lower()
+
+
+def _isWhatsAppObject(obj: Any) -> bool:
+	appName = _getAppName(obj)
+	if "whatsapp" in appName:
+		return True
+	# WhatsApp Web in Chrome/Edge/Firefox or WebView2 host.
+	try:
+		fg = api.getForegroundObject() if api else None
+		fgName = str(_safeAttr(fg, "name", "") or "").lower()
+		if "whatsapp" in fgName:
+			return True
+	except Exception:
+		pass
+	return False
+
+
+def _getObjectLocation(obj: Any) -> Optional[Tuple[int, int, int, int]]:
+	"""Extract a validated ``(left, top, width, height)`` screen tuple."""
+	loc = _safeAttr(obj, "location")
+	if not loc:
+		return None
+	try:
+		left, top, width, height = int(loc[0]), int(loc[1]), int(loc[2]), int(loc[3])
+	except Exception:
+		try:
+			left = int(loc.left)
+			top = int(loc.top)
+			width = int(loc.width)
+			height = int(loc.height)
+		except Exception:
+			return None
+	if width < MIN_CAPTURE_DIMENSION or height < MIN_CAPTURE_DIMENSION:
+		return None
+	return (left, top, width, height)
+
+
+def _isGraphicObject(obj: Any) -> bool:
+	"""Return ``True`` when ``obj`` directly represents a graphic or image."""
+	role = _safeAttr(obj, "role")
+	if role is not None and role in _getGraphicRoles():
+		return True
+	# Check HTML / web tags exposed by Gecko/Chromium/WebView2.
+	ia2Attrs = _safeAttr(obj, "IA2Attributes")
+	if isinstance(ia2Attrs, dict):
+		tag = str(ia2Attrs.get("tag") or "").lower()
+		if tag in ("img", "canvas", "svg", "picture", "figure"):
+			return True
+	# Check UI Automation ControlType (used by WinUI 3 WhatsApp Desktop, Photos, etc.).
+	uiaElement = _safeAttr(obj, "UIAElement")
+	if uiaElement is not None:
+		try:
+			if getattr(uiaElement, "currentControlType", None) == _UIA_IMAGE_CONTROL_TYPE:
+				return True
+		except Exception:
+			pass
+	return False
+
+
+def _mediaScore(obj: Any, loc: Tuple[int, int, int, int], inWhatsApp: bool) -> int:
+	"""Rank how likely a descendant object is to be the target image."""
+	width, height = loc[2], loc[3]
+	if width < MIN_EMBEDDED_GRAPHIC_SIZE or height < MIN_EMBEDDED_GRAPHIC_SIZE:
+		return 0
+	area = width * height
+	isGraphic = _isGraphicObject(obj)
+	if isGraphic:
+		# Prefer actual media graphics strongly over arbitrary containers.
+		return area + 10_000_000
+
+	if not inWhatsApp:
+		return 0
+
+	# WhatsApp Desktop (WinUI 3 / WebView2) sometimes wraps photos and stickers
+	# in Custom/Button/Group UIA nodes whose AutomationId or ClassName identifies
+	# the media surface.
+	hints = " ".join([
+		str(_safeAttr(obj, "UIAAutomationId", "") or ""),
+		str(_safeAttr(obj, "windowClassName", "") or ""),
+		str(_safeAttr(obj, "name", "") or ""),
+	]).lower()
+	if any(word in hints for word in _MEDIA_KEYWORDS):
+		if not any(chrome in hints for chrome in _CHROME_KEYWORDS):
+			return area + 1_000_000
+	return 0
+
+
+def _findBestGraphicDescendant(
+	root: Any,
+	inWhatsApp: bool,
+	maxDepth: int = 6,
+	maxNodes: int = 80,
+	timeBudget: float = 0.35,
+) -> Optional[Tuple[Any, Tuple[int, int, int, int]]]:
+	"""Breadth-first scan under ``root`` for the most prominent image element."""
+	deadline = time.monotonic() + timeBudget
+	queue: List[Tuple[Any, int]] = [(root, 0)]
+	visited = 0
+	bestObj = None
+	bestLoc = None
+	bestScore = 0
+
+	while queue and visited < maxNodes and time.monotonic() < deadline:
+		current, depth = queue.pop(0)
+		if depth > 0:
+			loc = _getObjectLocation(current)
+			if loc is not None:
+				score = _mediaScore(current, loc, inWhatsApp)
+				if score > bestScore:
+					bestScore = score
+					bestObj = current
+					bestLoc = loc
+		if depth >= maxDepth:
+			continue
+		try:
+			children = _safeAttr(current, "children") or []
+		except Exception:
+			children = []
+		for child in children:
+			visited += 1
+			if visited > maxNodes or time.monotonic() >= deadline:
+				break
+			queue.append((child, depth + 1))
+
+	if bestObj is not None and bestLoc is not None:
+		return (bestObj, bestLoc)
+	return None
+
+
+def _isSmallChromeControl(obj: Any, loc: Tuple[int, int, int, int]) -> bool:
+	"""Detect small toolbar buttons (e.g. Close/Download in a photo viewer)."""
+	width, height = loc[2], loc[3]
+	if width > 140 or height > 100:
+		return False
+	name = str(_safeAttr(obj, "name", "") or "").lower()
+	if any(word in name for word in _CHROME_KEYWORDS):
+		return True
+	return False
+
+
+def _tryGetFocusedImageFilePath(focus: Any) -> Optional[str]:
+	"""Return a local image file path if focus is on an image file in Explorer."""
+	# 1. Direct path exposed in object value or name (some file managers / dialogs).
+	for attr in ("value", "name"):
+		candidate = str(_safeAttr(focus, attr, "") or "").strip().strip('"')
+		if candidate and os.path.isfile(candidate):
+			_, ext = os.path.splitext(candidate)
+			if ext.lower() in IMAGE_EXTENSIONS:
+				return candidate
+
+	# 2. Windows File Explorer / Desktop via Shell.Application COM.
+	appName = _getAppName(focus)
+	if appName != "explorer":
+		return None
+
+	fg = api.getForegroundObject() if api else None
+	fgHwnd = _safeAttr(fg, "windowHandle")
+	focusName = str(_safeAttr(focus, "name", "") or "").strip()
+
+	try:
+		import comtypes.client
+
+		shell = comtypes.client.CreateObject("Shell.Application")
+		windows = shell.Windows()
+		for idx in range(windows.Count):
+			win = windows.Item(idx)
+			if not win:
+				continue
+			if fgHwnd and getattr(win, "HWND", None) != fgHwnd:
+				continue
+			doc = getattr(win, "Document", None)
+			if not doc:
+				continue
+			focusedItem = getattr(doc, "FocusedItem", None)
+			path = getattr(focusedItem, "Path", "") if focusedItem else ""
+			if path and os.path.isfile(path):
+				_, ext = os.path.splitext(path)
+				if ext.lower() in IMAGE_EXTENSIONS:
+					return path
+			selected = doc.SelectedItems()
+			if selected and selected.Count == 1:
+				selPath = getattr(selected.Item(0), "Path", "")
+				if selPath and os.path.isfile(selPath):
+					_, ext = os.path.splitext(selPath)
+					if ext.lower() in IMAGE_EXTENSIONS:
+						return selPath
+	except Exception:
+		log.debugWarning("AI Assistant: Shell.Application lookup failed", exc_info=True)
+
+	# 3. Desktop icons (Progman / WorkerW) when Explorer window list didn't match.
+	if focusName:
+		for folder in (
+			os.path.join(os.path.expanduser("~"), "Desktop"),
+			os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Desktop"),
+		):
+			if not os.path.isdir(folder):
+				continue
+			direct = os.path.join(folder, focusName)
+			if os.path.isfile(direct):
+				_, ext = os.path.splitext(direct)
+				if ext.lower() in IMAGE_EXTENSIONS:
+					return direct
+			# Windows often hides file extensions in the display name.
+			for ext in IMAGE_EXTENSIONS:
+				withExt = direct + ext
+				if os.path.isfile(withExt):
+					return withExt
+	return None
+
+
+def _getBrowseModeObject(focus: Any) -> Optional[Any]:
+	"""Return the NVDAObject at the browse-mode virtual caret, if active."""
+	ti = _safeAttr(focus, "treeInterceptor")
+	if ti is None or _safeAttr(ti, "passThrough", True):
+		return None
+	current = _safeAttr(ti, "currentNVDAObject")
+	if current is not None:
+		return current
+	if textInfos is not None:
+		try:
+			info = ti.makeTextInfo(textInfos.POSITION_CARET)
+			return _safeAttr(info, "NVDAObjectAtStart")
+		except Exception:
+			pass
+	return None
+
+
+def _selectTargetObjectAndRect() -> Tuple[Optional[Any], Optional[Tuple[int, int, int, int]], str]:
+	"""Find the best screen rectangle and label for the focused image."""
+	if api is None:
+		return (None, None, "")
+
+	focus = api.getFocusObject()
+	navigator = api.getNavigatorObject()
+	browseObj = _getBrowseModeObject(focus) if focus is not None else None
+	inWhatsApp = _isWhatsAppObject(focus) or _isWhatsAppObject(navigator)
+
+	# Build ordered candidate list:
+	# - If the user explicitly moved the navigator object to a graphic, honor it.
+	# - If in browse mode (browsers / WhatsApp Web), prefer the virtual caret object.
+	# - Otherwise use focus, then navigator as fallback.
+	candidates: List[Any] = []
+	if navigator is not None and navigator != focus and _isGraphicObject(navigator):
+		candidates.append(navigator)
+	if browseObj is not None:
+		candidates.append(browseObj)
+	if focus is not None and focus not in candidates:
+		candidates.append(focus)
+	if navigator is not None and navigator not in candidates:
+		candidates.append(navigator)
+
+	for obj in candidates:
+		loc = _getObjectLocation(obj)
+		label = str(_safeAttr(obj, "name", "") or "").strip()
+
+		# 1. Direct graphic element.
+		if _isGraphicObject(obj) and loc is not None:
+			return (obj, loc, label or "focused image")
+
+		# 2. Container holding a prominent embedded graphic (e.g., WhatsApp photo
+		# message bubble, link wrapping an <img>, media card).
+		embedded = _findBestGraphicDescendant(obj, inWhatsApp=inWhatsApp)
+		if embedded is not None:
+			embObj, embLoc = embedded
+			embLabel = str(_safeAttr(embObj, "name", "") or label or "").strip()
+			return (embObj, embLoc, embLabel or "focused image")
+
+		# 3. Lightbox / photo viewer toolbar button: if focus is on a tiny
+		# "Close" or "Download" button inside WhatsApp media viewer or Windows
+		# Photos, look for the large displayed graphic in the foreground window.
+		appName = _getAppName(obj)
+		if (inWhatsApp or "photos" in appName) and loc is not None and _isSmallChromeControl(obj, loc):
+			fg = api.getForegroundObject()
+			if fg is not None and fg != obj:
+				fgMedia = _findBestGraphicDescendant(fg, inWhatsApp=inWhatsApp, maxDepth=5, maxNodes=60)
+				if fgMedia is not None:
+					fgObj, fgLoc = fgMedia
+					if fgLoc[2] >= 160 and fgLoc[3] >= 160:
+						return (fgObj, fgLoc, str(_safeAttr(fgObj, "name", "") or "displayed image"))
+
+		# 4. Focused element itself has a usable visual bounding box (e.g.,
+		# WhatsApp WebView2 media bubble or custom canvas control).
+		if loc is not None:
+			return (obj, loc, label or "focused item")
+
+	return (None, None, "")
+
+
+def _getVirtualScreenBounds() -> Optional[Tuple[int, int, int, int]]:
+	"""Return ``(vx, vy, vw, vh)`` for the Windows virtual desktop."""
+	try:
+		user32 = ctypes.windll.user32
+		vx = int(user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+		vy = int(user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+		vw = int(user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN))
+		vh = int(user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN))
+		if vw > 0 and vh > 0:
+			return (vx, vy, vw, vh)
+	except Exception:
+		pass
+	return None
+
+
+def clampRectToScreen(
+	rect: Tuple[int, int, int, int],
+	screenBounds: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[Tuple[int, int, int, int]]:
+	"""Clamp ``(left, top, width, height)`` to visible virtual screen bounds."""
+	left, top, width, height = rect
+	if width <= 0 or height <= 0:
+		return None
+	if screenBounds is None:
+		screenBounds = _getVirtualScreenBounds()
+	if screenBounds is None:
+		return (left, top, width, height)
+	vx, vy, vw, vh = screenBounds
+	x1 = max(left, vx)
+	y1 = max(top, vy)
+	x2 = min(left + width, vx + vw)
+	y2 = min(top + height, vy + vh)
+	newW = x2 - x1
+	newH = y2 - y1
+	if newW < MIN_CAPTURE_DIMENSION or newH < MIN_CAPTURE_DIMENSION:
+		return None
+	return (x1, y1, newW, newH)
+
+
+def encodeWxImage(image: Any, sourceLabel: str = "") -> CapturedImage:
+	"""Resize if needed and encode a ``wx.Image`` into PNG (or JPEG if large)."""
+	if wx is None:
+		raise ImageCaptureError("wxPython is not available.")
+	if not image or not image.IsOk():
+		raise ImageCaptureError("The captured image is empty.")
+	width = image.GetWidth()
+	height = image.GetHeight()
+	if width < MIN_CAPTURE_DIMENSION or height < MIN_CAPTURE_DIMENSION:
+		raise ImageCaptureError("The focused item is too small to be a visible image.")
+
+	if max(width, height) > MAX_IMAGE_DIMENSION:
+		scale = MAX_IMAGE_DIMENSION / float(max(width, height))
+		newW = max(1, int(round(width * scale)))
+		newH = max(1, int(round(height * scale)))
+		image = image.Scale(newW, newH, wx.IMAGE_QUALITY_HIGH)
+		width, height = newW, newH
+
+	pngBuf = io.BytesIO()
+	if not image.SaveFile(pngBuf, wx.BITMAP_TYPE_PNG):
+		raise ImageCaptureError("Could not encode the captured image.")
+	pngBytes = pngBuf.getvalue()
+	if not pngBytes:
+		raise ImageCaptureError("The encoded image was empty.")
+
+	if len(pngBytes) <= PNG_SOFT_LIMIT_BYTES:
+		return CapturedImage(pngBytes, "image/png", sourceLabel=sourceLabel, width=width, height=height)
+
+	jpgBuf = io.BytesIO()
+	try:
+		image.SetOption(wx.IMAGE_OPTION_QUALITY, 88)
+	except Exception:
+		pass
+	if image.SaveFile(jpgBuf, wx.BITMAP_TYPE_JPEG):
+		jpgBytes = jpgBuf.getvalue()
+		if jpgBytes and len(jpgBytes) < len(pngBytes):
+			return CapturedImage(jpgBytes, "image/jpeg", sourceLabel=sourceLabel, width=width, height=height)
+	return CapturedImage(pngBytes, "image/png", sourceLabel=sourceLabel, width=width, height=height)
+
+
+def loadImageFromFile(path: str) -> CapturedImage:
+	"""Read and normalize a local image file for vision models."""
+	if not path or not os.path.isfile(path):
+		raise ImageCaptureError("The image file could not be found.")
+	size = os.path.getsize(path)
+	if size <= 0:
+		raise ImageCaptureError("The image file is empty.")
+	if size > MAX_FILE_BYTES:
+		raise ImageCaptureError("The image file is larger than 25 megabytes.")
+
+	label = os.path.basename(path)
+	_, ext = os.path.splitext(path)
+	mime = _mimeForExtension(ext)
+
+	# Prefer wx.Image normalization so oversized photos, BMP, and TIFF are
+	# automatically converted to compact PNG/JPEG.
+	if wx is not None:
+		try:
+			noLog = wx.LogNull()
+			try:
+				img = wx.Image(path, wx.BITMAP_TYPE_ANY)
+			finally:
+				del noLog
+			if img.IsOk():
+				return encodeWxImage(img, sourceLabel=label)
+		except Exception:
+			log.debugWarning("AI Assistant: wx.Image could not decode file, falling back to raw bytes", exc_info=True)
+
+	# Raw fallback for formats wx may not have a handler for (e.g. WebP).
+	if mime in ("image/png", "image/jpeg", "image/webp", "image/gif"):
+		with open(path, "rb") as handle:
+			raw = handle.read()
+		if raw:
+			return CapturedImage(raw, mime, sourceLabel=label)
+	raise ImageCaptureError("Could not read this image format.")
+
+
+def captureScreenRect(rect: Tuple[int, int, int, int], sourceLabel: str = "") -> CapturedImage:
+	"""Capture a screen rectangle using ``wx.ScreenDC`` and return a ``CapturedImage``."""
+	if wx is None:
+		raise ImageCaptureError("Screen capture requires wxPython.")
+	clamped = clampRectToScreen(rect)
+	if clamped is None:
+		raise ImageCaptureError("The focused image is off screen or has no visible size.")
+	left, top, width, height = clamped
+	screenDC = wx.ScreenDC()
+	memDC = wx.MemoryDC()
+	bitmap = wx.Bitmap(width, height)
+	try:
+		memDC.SelectObject(bitmap)
+		ok = memDC.Blit(0, 0, width, height, screenDC, left, top)
+	finally:
+		memDC.SelectObject(wx.NullBitmap)
+	if not ok or not bitmap.IsOk():
+		raise ImageCaptureError("Could not capture the screen region for the focused image.")
+	return encodeWxImage(bitmap.ConvertToImage(), sourceLabel=sourceLabel)
+
+
+def captureClipboardImage() -> Optional[CapturedImage]:
+	"""Capture a bitmap or copied image file from the Windows clipboard."""
+	if wx is None:
+		return None
+	clipboard = wx.TheClipboard
+	if not clipboard.Open():
+		return None
+	try:
+		if clipboard.IsSupported(wx.DataFormat(wx.DF_BITMAP)):
+			bmpData = wx.BitmapDataObject()
+			if clipboard.GetData(bmpData):
+				bitmap = bmpData.GetBitmap()
+				if bitmap and bitmap.IsOk():
+					return encodeWxImage(bitmap.ConvertToImage(), sourceLabel="clipboard image")
+		if clipboard.IsSupported(wx.DataFormat(wx.DF_FILENAME)):
+			fileData = wx.FileDataObject()
+			if clipboard.GetData(fileData):
+				for path in fileData.GetFilenames():
+					_, ext = os.path.splitext(path)
+					if ext.lower() in IMAGE_EXTENSIONS and os.path.isfile(path):
+						return loadImageFromFile(path)
+	except ImageCaptureError:
+		raise
+	except Exception:
+		log.debugWarning("AI Assistant: could not read image from clipboard", exc_info=True)
+	finally:
+		clipboard.Close()
+	return None
+
+
+def captureFocusedImage(allowClipboardFallback: bool = True) -> CapturedImage:
+	"""Capture the image that currently has focus anywhere on Windows or in WhatsApp.
+
+	Must be called on NVDA's main thread because it reads NVDA objects,
+	``wx.ScreenDC`` and ``wx.TheClipboard``.
+	"""
+	focus = api.getFocusObject() if api else None
+	if focus is not None:
+		filePath = _tryGetFocusedImageFilePath(focus)
+		if filePath:
+			return loadImageFromFile(filePath)
+
+	_, rect, label = _selectTargetObjectAndRect()
+	if rect is not None:
+		return captureScreenRect(rect, sourceLabel=label)
+
+	if allowClipboardFallback:
+		clipImage = captureClipboardImage()
+		if clipImage is not None:
+			return clipImage
+
+	raise ImageCaptureError(
+		"No focused image was found. Move focus to an image, a WhatsApp photo message, "
+		"or an image file, then try again."
+	)

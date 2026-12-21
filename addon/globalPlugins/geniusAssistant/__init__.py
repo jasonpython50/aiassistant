@@ -3,26 +3,32 @@
 # Copyright (C) 2025-2026 Emmanuel Asamoah
 # This file is covered by the GNU General Public License, version 2 or later.
 
-"""Send selected text to a large language model and read, show or copy the reply.
+"""Send selected text or a focused image to an AI model and read, show or copy the reply.
 
-Two gestures drive the add-on:
+Three default gestures drive the add-on:
 
-* ``control+shift+k`` shows the reply in a window, where follow-up questions
-  can be asked.
-* ``control+shift+l`` copies the reply to the clipboard without showing anything.
+* ``control+shift+k`` sends selected text and shows the reply in a window,
+  where follow-up questions can be asked.
+* ``control+shift+l`` sends selected text and copies the reply to the
+  clipboard without showing anything.
+* ``control+shift+j`` captures the focused image anywhere on Windows or inside
+  WhatsApp, sends it to a vision model, and shows the description in a window
+  where follow-up questions about the image can be asked.
 
-Every network call happens on a background thread. Everything that touches NVDA
-or wx is marshalled back onto the main thread with :func:`wx.CallAfter`.
+Every network and CLI call happens on a background thread. Everything that
+touches NVDA or wx is marshalled back onto the main thread with
+:func:`wx.CallAfter`.
 """
 
 import json
+import os
 import re
 import socket
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import addonHandler
 import api
@@ -38,6 +44,8 @@ import ui
 import wx
 from gui import guiHelper, settingsDialogs
 from logHandler import log
+
+from . import imageCapture, planAuth
 
 try:
 	# Installs the gettext lookup as _ in this module's globals.
@@ -77,6 +85,16 @@ OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 #: Milliseconds between progress beeps while a request is running.
 BEEP_INTERVAL = 2000
 
+#: Default instruction used by Control+Shift+J when the user has not set one.
+DEFAULT_IMAGE_PROMPT = _(
+	"Describe this image clearly and concisely for a blind screen reader user. "
+	"Include any visible text verbatim, the main subjects or people, important details, "
+	"colors, and layout so the user can fully understand what is shown."
+)
+
+#: Options for how the ChatGPT plan provider authenticates.
+CHATGPT_AUTH_MODES = ("auto", "oauth", "codex")
+
 CONFIG_SPEC = {
 	"openaiApiKey": 'string(default="")',
 	"anthropicApiKey": 'string(default="")',
@@ -94,6 +112,11 @@ CONFIG_SPEC = {
 	"serviceModels": 'string(default="")',
 	"systemPrompt": 'string(default="")',
 	"promptTemplate": 'string(default="")',
+	"imagePrompt": 'string(default="")',
+	"chatgptAuthMode": 'option("auto", "oauth", "codex", default="auto")',
+	"chatgptHostId": 'string(default="")',
+	"antigravityCliPath": 'string(default="")',
+	"codexCliPath": 'string(default="")',
 	"maxTokens": "integer(default=2048, min=64, max=32000)",
 	"temperature": "float(default=0.7, min=0.0, max=1.0)",
 	"reasoningEffort": 'option("low", "medium", "high", "xhigh", default="low")',
@@ -123,6 +146,9 @@ _ANTHROPIC_EFFORT = ("low", "medium", "high", "xhigh", "max")
 _XAI_EFFORT = ("low", "medium", "high", "xhigh")
 #: What Gemini 3 models accept as a thinking level.
 _GEMINI_EFFORT = ("low", "medium", "high")
+#: What Antigravity Gemini 4 models accept as a thinking level.
+_ANTIGRAVITY_XHIGH_EFFORT = ("low", "medium", "high", "xhigh")
+_ANTIGRAVITY_BASIC_EFFORT = ("low", "medium", "high")
 
 
 class AiAssistantError(Exception):
@@ -139,18 +165,7 @@ def _model(
 	minTokens: int = 0,
 	known: bool = True,
 ) -> Dict[str, Any]:
-	"""Describe one model together with the request quirks it needs.
-
-	:param tokenParam: Name of the output length field in the request body.
-	:param temperature: ``False`` for models that reject a sampling temperature.
-	:param effort: How reasoning effort is sent: ``"openai"``, ``"anthropic"``,
-		``"gemini"``, ``"openrouter"``, or ``None`` when the model has no control.
-	:param effortValues: The effort levels this model accepts. Anything the user
-		asks for outside this set is stepped down rather than sent and rejected.
-	:param minTokens: Floor applied to the configured output budget, so hidden
-		reasoning tokens cannot swallow the whole allowance.
-	:param known: ``False`` for a hand typed model the add-on knows nothing about.
-	"""
+	"""Describe one model together with the request quirks it needs."""
 	return {
 		"id": identifier,
 		"description": description,
@@ -164,21 +179,13 @@ def _model(
 
 
 def resolveEffort(modelInfo: Dict[str, Any], requested: str) -> Optional[str]:
-	"""Return the effort to send, stepped down to what this model accepts.
-
-	Providers moved at different speeds: the GPT-5.6 family understands six
-	levels, older OpenAI models understand three. Sending a level a model does
-	not know is a hard request error, so pick the strongest one it does know
-	without exceeding what the user asked for.
-	"""
+	"""Return the effort to send, stepped down to what this model accepts."""
 	allowed = [value for value in (modelInfo.get("effortValues") or ()) if value in EFFORT_LADDER]
 	if not allowed:
 		return None
 	if requested in allowed:
 		return requested
 	wanted = EFFORT_LADDER.index(requested) if requested in EFFORT_LADDER else EFFORT_LADDER.index("high")
-	# "none" switches reasoning off entirely, which is never a step down the
-	# user asked for, so only fall back to it when nothing else is offered.
 	atOrBelow = [
 		value for value in allowed if value != "none" and EFFORT_LADDER.index(value) <= wanted
 	]
@@ -190,13 +197,21 @@ def resolveEffort(modelInfo: Dict[str, Any], requested: str) -> Optional[str]:
 	return None
 
 
+def getChatGptTokenPath() -> str:
+	"""Return the local file path storing Sign in with ChatGPT OAuth tokens."""
+	configDir = getattr(getattr(globalVars, "appArgs", None), "configPath", "") or ""
+	if not configDir:
+		configDir = os.path.join(os.path.expanduser("~"), ".genius_ai_assistant")
+	return os.path.join(configDir, "aiAssistant_chatgpt_auth.json")
+
+
 # Reasoning models spend part of the output budget on hidden reasoning tokens,
 # so they get a floor well above the visible reply.
 _REASONING_FLOOR = 4096
 
 PROVIDERS: Dict[str, Dict[str, Any]] = {
 	"openai": {
-		"label": _("OpenAI (GPT)"),
+		"label": _("OpenAI (GPT, API key)"),
 		"keyOption": "openaiApiKey",
 		"keyLabel": _("Open&AI API key:"),
 		"models": [
@@ -276,8 +291,69 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 			_model("gpt-4o-mini", _("GPT-4o mini. A compact and inexpensive GPT-4o.")),
 		],
 	},
+	"chatgpt": {
+		"label": _("ChatGPT plan (Sign in with ChatGPT, no API key)"),
+		"authType": "plan",
+		"models": [
+			_model(
+				"gpt-5.6-terra",
+				_(
+					"GPT-5.6 Terra via your ChatGPT plan. Strong vision and balanced reasoning "
+					"for everyday text and image descriptions."
+				),
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_FULL_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gpt-5.6-sol",
+				_("GPT-5.6 Sol via your ChatGPT plan. Deepest vision and reasoning, slower replies."),
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_FULL_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gpt-5.6-luna",
+				_("GPT-5.6 Luna via your ChatGPT plan. Fastest replies for quick image and text tasks."),
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_FULL_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gpt-5.5",
+				_("GPT-5.5 via your ChatGPT plan. Previous generation flagship with vision support."),
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_BASIC_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gpt-5.4",
+				_("GPT-5.4 via your ChatGPT plan. Capable reasoning and vision model."),
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_BASIC_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gpt-5.4-mini",
+				_("GPT-5.4 mini via your ChatGPT plan. Fast compact vision and reasoning model."),
+				temperature=False,
+				effort="openai",
+				effortValues=_OPENAI_BASIC_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gpt-4o",
+				_("GPT-4o via your ChatGPT plan. Quick non-reasoning vision model."),
+			),
+		],
+	},
 	"anthropic": {
-		"label": _("Anthropic (Claude)"),
+		"label": _("Anthropic (Claude, API key)"),
 		"keyOption": "anthropicApiKey",
 		"keyLabel": _("Ant&hropic API key:"),
 		"models": [
@@ -318,7 +394,7 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 		],
 	},
 	"xai": {
-		"label": _("xAI (Grok)"),
+		"label": _("xAI (Grok, API key)"),
 		"keyOption": "xaiApiKey",
 		"keyLabel": _("&xAI API key:"),
 		"models": [
@@ -347,16 +423,13 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 		],
 	},
 	"gemini": {
-		"label": _("Google (Gemini)"),
+		"label": _("Google (Gemini, API key)"),
 		"keyOption": "geminiApiKey",
 		"keyLabel": _("Google &Gemini API key:"),
-		# Every Gemini 3 model thinks before answering, whether asked to or not,
-		# and that thinking comes out of the output budget. Without a floor and
-		# a thinking level, short budgets came back empty and long ones slow.
 		"models": [
 			_model(
 				"gemini-3.8-flash",
-				_("The newest Gemini. Fast, and strong on most tasks."),
+				_("The newest Gemini. Fast, and strong on most tasks including vision."),
 				effort="gemini",
 				effortValues=_GEMINI_EFFORT,
 				minTokens=_REASONING_FLOOR,
@@ -384,15 +457,81 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 			),
 			_model(
 				"gemini-3.1-pro-preview",
-				_("Gemini Pro preview. The most capable Gemini, for complex reasoning."),
+				_("Gemini Pro preview. The most capable Gemini, for complex reasoning and vision."),
 				effort="gemini",
 				effortValues=_GEMINI_EFFORT,
 				minTokens=_REASONING_FLOOR,
 			),
 		],
 	},
+	"antigravity": {
+		"label": _("Google Antigravity plan (Sign in with Google, no API key)"),
+		"authType": "plan",
+		"models": [
+			_model(
+				"gemini-4-neon",
+				_(
+					"Gemini 4 Neon via your Google Antigravity plan. Google's flagship vision "
+					"and reasoning model. Requires a paid Google AI Pro, Ultra, Team or Enterprise plan."
+				),
+				temperature=False,
+				effort="antigravity",
+				effortValues=_ANTIGRAVITY_XHIGH_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gemini-4-carbon",
+				_(
+					"Gemini 4 Carbon via your Google Antigravity plan. Frontier Google vision "
+					"model on paid Google AI Pro, Ultra, Team and Enterprise plans."
+				),
+				temperature=False,
+				effort="antigravity",
+				effortValues=_ANTIGRAVITY_BASIC_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gemini-helium",
+				_(
+					"Gemini Helium via your Google Antigravity plan. Fast, high-efficiency "
+					"Google vision model available on all plans including Free and Plus."
+				),
+				temperature=False,
+				effort="antigravity",
+				effortValues=_ANTIGRAVITY_XHIGH_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gemini-4-hydrogen",
+				_(
+					"Gemini 4 Hydrogen via your Google Antigravity plan. Fast everyday Google "
+					"vision model available on all plans."
+				),
+				temperature=False,
+				effort="antigravity",
+				effortValues=_ANTIGRAVITY_XHIGH_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gemini-3.8-flash",
+				_("Gemini 3.8 Flash via your Google Antigravity plan, where enabled for your account."),
+				temperature=False,
+				effort="antigravity",
+				effortValues=_ANTIGRAVITY_BASIC_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+			_model(
+				"gemini-3.1-pro",
+				_("Gemini 3.1 Pro via your Google Antigravity plan, where enabled for your account."),
+				temperature=False,
+				effort="antigravity",
+				effortValues=_ANTIGRAVITY_BASIC_EFFORT,
+				minTokens=_REASONING_FLOOR,
+			),
+		],
+	},
 	"cohere": {
-		"label": _("Cohere (Command)"),
+		"label": _("Cohere (Command, API key)"),
 		"keyOption": "cohereApiKey",
 		"keyLabel": _("&Cohere API key:"),
 		"models": [
@@ -403,13 +542,9 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 		],
 	},
 	"openrouter": {
-		"label": _("OpenRouter (models from many companies, one key)"),
+		"label": _("OpenRouter (models from many companies, one API key)"),
 		"keyOption": "openrouterApiKey",
 		"keyLabel": _("Ope&nRouter API key:"),
-		# A short list of good starting points. The full catalogue can be loaded
-		# from the settings panel. OpenRouter translates each request for the
-		# underlying provider itself, so every model here shares one request
-		# shape and only reasoning support differs.
 		"models": [
 			_model(
 				"openrouter/auto",
@@ -475,12 +610,21 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 }
 
 #: Fixed ordering for the service list, so the panel never reshuffles itself.
-PROVIDER_ORDER: List[str] = ["openai", "anthropic", "xai", "gemini", "cohere", "openrouter"]
+PROVIDER_ORDER: List[str] = [
+	"openai",
+	"chatgpt",
+	"anthropic",
+	"xai",
+	"gemini",
+	"antigravity",
+	"cohere",
+	"openrouter",
+]
 
-#: The OpenRouter catalogue, keyed by model identifier, once it has been
-#: downloaded. Filled from a worker thread, read from anywhere; whole dict
-#: replacement is atomic, so readers never see a half built catalogue.
+#: Dynamic catalogues downloaded at runtime for OpenRouter, Antigravity and ChatGPT.
 _openRouterCatalog: Dict[str, Dict[str, Any]] = {}
+_antigravityCatalog: Dict[str, Dict[str, Any]] = {}
+_chatGptCatalog: Dict[str, Dict[str, Any]] = {}
 
 
 def getProvider(serviceId: str) -> Dict[str, Any]:
@@ -488,40 +632,62 @@ def getProvider(serviceId: str) -> Dict[str, Any]:
 	return PROVIDERS.get(serviceId) or PROVIDERS["openai"]
 
 
-def getModelIds(serviceId: str) -> List[str]:
-	"""Return the identifiers of every model offered by ``serviceId``.
+def isPlanProvider(serviceId: str) -> bool:
+	"""Whether ``serviceId`` authenticates through a subscription plan rather than an API key."""
+	return getProvider(serviceId).get("authType") == "plan"
 
-	For OpenRouter the recommended models come first, followed by every other
-	model in the downloaded catalogue in alphabetical order.
-	"""
-	ids = [entry["id"] for entry in getProvider(serviceId)["models"]]
+
+def _getDynamicCatalog(serviceId: str) -> Dict[str, Dict[str, Any]]:
 	if serviceId == "openrouter":
-		catalog = _openRouterCatalog
+		return _openRouterCatalog
+	if serviceId == "antigravity":
+		return _antigravityCatalog
+	if serviceId == "chatgpt":
+		return _chatGptCatalog
+	return {}
+
+
+def getModelIds(serviceId: str) -> List[str]:
+	"""Return the identifiers of every model offered by ``serviceId``."""
+	ids = [entry["id"] for entry in getProvider(serviceId)["models"]]
+	catalog = _getDynamicCatalog(serviceId)
+	if catalog:
 		ids.extend(sorted(identifier for identifier in catalog if identifier not in ids))
 	return ids
 
 
 def findModel(serviceId: str, modelId: str) -> Dict[str, Any]:
-	"""Look ``modelId`` up in ``serviceId``.
-
-	An unknown identifier is treated as a hand typed custom model: it keeps the
-	provider's most conservative request shape so that a brand new model the
-	add-on has never heard of still works.
-	"""
+	"""Look ``modelId`` up in ``serviceId``."""
 	for entry in getProvider(serviceId)["models"]:
 		if entry["id"] == modelId:
 			return entry
+	catalog = _getDynamicCatalog(serviceId)
+	if modelId in catalog:
+		return catalog[modelId]
 	if serviceId == "openrouter":
-		entry = _openRouterCatalog.get(modelId)
-		if entry:
-			return entry
-		# OpenRouter quietly drops parameters a model does not support, so an
-		# unknown model can still be offered a temperature and an effort.
 		return _model(
 			modelId,
 			_("A model the add-on has no details for yet. Load the full model list to see a description."),
 			effort="openrouter",
 			effortValues=EFFORT_LEVELS,
+			known=False,
+		)
+	if serviceId == "antigravity":
+		return _model(
+			modelId,
+			_("A Google Antigravity model selected for your plan."),
+			temperature=False,
+			effort="antigravity",
+			effortValues=_ANTIGRAVITY_XHIGH_EFFORT,
+			known=False,
+		)
+	if serviceId == "chatgpt":
+		return _model(
+			modelId,
+			_("A ChatGPT plan model."),
+			temperature=False,
+			effort="openai",
+			effortValues=_OPENAI_BASIC_EFFORT,
 			known=False,
 		)
 	return _model(modelId, _("A custom model. The add-on has no description for it."), known=False)
@@ -547,22 +713,18 @@ def _describeCatalogEntry(entry: Dict[str, Any], reasons: bool) -> str:
 	inputPrice = _formatPrice(pricing.get("prompt"))
 	outputPrice = _formatPrice(pricing.get("completion"))
 	if inputPrice == "0" and outputPrice == "0":
-		# Translators: Part of a model description.
 		parts.append(_("Free to use."))
 	elif inputPrice is not None and outputPrice is not None:
 		parts.append(
-			# Translators: Part of a model description. Prices are in US dollars.
 			_("Costs {input} dollars per million tokens read and {output} per million written.").format(
 				input=inputPrice, output=outputPrice
 			)
 		)
 	if reasons:
-		# Translators: Part of a model description.
 		parts.append(_("Reasons before answering."))
 	context = entry.get("context_length")
 	if isinstance(context, int) and context > 0:
 		parts.append(
-			# Translators: Part of a model description. {count} is a number of tokens.
 			_("Reads up to {count} tokens at once.").format(count="{0:,}".format(context))
 		)
 	summary = str(entry.get("description") or "").strip()
@@ -575,11 +737,7 @@ def _describeCatalogEntry(entry: Dict[str, Any], reasons: bool) -> str:
 
 
 def catalogEntryToModel(entry: Any) -> Optional[Dict[str, Any]]:
-	"""Convert one OpenRouter catalogue entry into the add-on's model record.
-
-	Returns ``None`` for anything that cannot answer a chat request with text,
-	such as image generators or batch only variants.
-	"""
+	"""Convert one OpenRouter catalogue entry into the add-on's model record."""
 	if not isinstance(entry, dict):
 		return None
 	identifier = entry.get("id")
@@ -611,10 +769,7 @@ def catalogEntryToModel(entry: Any) -> Optional[Dict[str, Any]]:
 
 
 def fetchOpenRouterCatalog(timeout: int) -> Dict[str, Dict[str, Any]]:
-	"""Download OpenRouter's public model list and remember it for this session.
-
-	No key is sent; the catalogue is public.
-	"""
+	"""Download OpenRouter's public model list and remember it for this session."""
 	global _openRouterCatalog
 	response = getJson(OPENROUTER_MODELS_URL, {}, timeout)
 	entries = response.get("data") if isinstance(response, dict) else None
@@ -631,14 +786,52 @@ def fetchOpenRouterCatalog(timeout: int) -> Dict[str, Dict[str, Any]]:
 	return catalog
 
 
-def resolveOpenRouterModel(modelInfo: Dict[str, Any], timeout: int) -> Dict[str, Any]:
-	"""Fill in what the add-on knows about an OpenRouter model typed by hand.
+def fetchAntigravityCatalog(configuredPath: str, timeout: int) -> Dict[str, Dict[str, Any]]:
+	"""Fetch the models enabled on the user's signed-in Antigravity plan."""
+	global _antigravityCatalog
+	try:
+		entries = planAuth.fetchAntigravityModels(configuredPath, timeout=timeout)
+	except planAuth.PlanAuthError as e:
+		raise AiAssistantError(str(e))
+	catalog: Dict[str, Dict[str, Any]] = {}
+	for slug, label in entries:
+		catalog[slug] = _model(
+			slug,
+			_("{label}. Available on your signed-in Google Antigravity plan.").format(label=label),
+			temperature=False,
+			effort="antigravity",
+			effortValues=_ANTIGRAVITY_XHIGH_EFFORT,
+			minTokens=_REASONING_FLOOR,
+		)
+	_antigravityCatalog = catalog
+	return catalog
 
-	Called from the worker thread. When the catalogue has not been downloaded
-	yet it is fetched once, so a model chosen from the full list in an earlier
-	session gets its proper request shape. A failure here is not fatal: the
-	request simply goes ahead with the generic shape.
-	"""
+
+def fetchChatGptCatalog(tokenPath: str, timeout: int) -> Dict[str, Dict[str, Any]]:
+	"""Fetch the models available to the signed-in ChatGPT OAuth account."""
+	global _chatGptCatalog
+	try:
+		ids = planAuth.fetchChatGptOAuthModels(tokenPath, timeout=timeout)
+	except planAuth.PlanAuthError as e:
+		raise AiAssistantError(str(e))
+	if not ids:
+		raise AiAssistantError(_("ChatGPT returned no models for this account."))
+	catalog: Dict[str, Dict[str, Any]] = {}
+	for modelId in ids:
+		catalog[modelId] = _model(
+			modelId,
+			_("{model}. Available on your signed-in ChatGPT plan.").format(model=modelId),
+			temperature=False,
+			effort="openai",
+			effortValues=_OPENAI_BASIC_EFFORT,
+			minTokens=_REASONING_FLOOR,
+		)
+	_chatGptCatalog = catalog
+	return catalog
+
+
+def resolveOpenRouterModel(modelInfo: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+	"""Fill in what the add-on knows about an OpenRouter model typed by hand."""
 	if modelInfo.get("known"):
 		return modelInfo
 	if not _openRouterCatalog:
@@ -651,35 +844,24 @@ def resolveOpenRouterModel(modelInfo: Dict[str, Any], timeout: int) -> Dict[str,
 
 
 def cleanMarkdown(text: str) -> str:
-	"""Strip markdown syntax while keeping the words a screen reader must read.
-
-	Fenced code blocks keep their contents. The previous release deleted them
-	outright, which silently threw away the answer whenever it was code.
-	"""
+	"""Strip markdown syntax while keeping the words a screen reader must read."""
 	if not text:
 		return ""
-	# Keep the body of a fenced block, drop the fence and its language tag.
 	text = re.sub(r"```[^\n`]*\n(.*?)```", r"\1", text, flags=re.DOTALL)
 	text = text.replace("```", "")
-	# Inline code, links and images.
 	text = re.sub(r"`([^`]*)`", r"\1", text)
 	text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)
 	text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
-	# Headings, block quotes and horizontal rules.
 	text = re.sub(r"^\s{0,3}#{1,6}\s+", "", text, flags=re.MULTILINE)
 	text = re.sub(r"^\s{0,3}>\s?", "", text, flags=re.MULTILINE)
 	text = re.sub(r"^\s{0,3}([*_-])(\s*\1){2,}\s*$", "", text, flags=re.MULTILINE)
-	# Emphasis. Longest markers first so bold is not mistaken for italic.
 	text = re.sub(r"\*\*\*(.+?)\*\*\*", r"\1", text, flags=re.DOTALL)
 	text = re.sub(r"\*\*(.+?)\*\*", r"\1", text, flags=re.DOTALL)
 	text = re.sub(r"(?<!\w)\*(?!\s)(.+?)(?<!\s)\*(?!\w)", r"\1", text, flags=re.DOTALL)
 	text = re.sub(r"___(.+?)___", r"\1", text, flags=re.DOTALL)
 	text = re.sub(r"__(.+?)__", r"\1", text, flags=re.DOTALL)
 	text = re.sub(r"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)", r"\1", text, flags=re.DOTALL)
-	# Bullets. Numbered lists keep their numbers so ordering survives.
 	text = re.sub(r"^(\s*)[*+-]\s+", r"\1", text, flags=re.MULTILINE)
-	# Table separator rows are pure noise. Table cell borders are read as
-	# "bar", so turn them into commas while keeping the cell text.
 	text = re.sub(r"^\s*\|?[\s:|-]{5,}\|?\s*$", "", text, flags=re.MULTILINE)
 	text = re.sub(r"^[ \t]*\|(.*?)\|?[ \t]*$", lambda m: ", ".join(
 		cell.strip() for cell in m.group(1).split("|")
@@ -714,6 +896,17 @@ def buildQuestionPrompt(question: str, text: Optional[str]) -> str:
 	return '{0}\n\n"""\n{1}\n"""'.format(question, text)
 
 
+def buildImagePrompt(customImagePrompt: str, sourceLabel: str = "") -> str:
+	"""Build the prompt sent alongside a captured image."""
+	base = (customImagePrompt or "").strip() or DEFAULT_IMAGE_PROMPT
+	label = (sourceLabel or "").strip()
+	if label and label.lower() not in ("focused image", "focused item", "displayed image", "clipboard image"):
+		return _("{prompt}\n\nContext label from screen reader: {label}").format(
+			prompt=base, label=label
+		)
+	return base
+
+
 def resolveOutputTokens(modelInfo: Dict[str, Any], configured: int) -> int:
 	"""Raise the configured budget to the model's floor when it has one."""
 	return max(int(configured), int(modelInfo.get("minTokens") or 0))
@@ -737,9 +930,6 @@ def _extractErrorMessage(payload: Any) -> str:
 	error = parsed.get("error")
 	if isinstance(error, dict):
 		message = str(error.get("message") or error.get("status") or "")
-		# OpenRouter wraps failures from the model's own provider. Its outer
-		# message is often just "Provider returned error", so prefer the
-		# provider's own explanation and say which provider it was.
 		metadata = error.get("metadata") if isinstance(error.get("metadata"), dict) else {}
 		upstream = metadata.get("raw")
 		if upstream:
@@ -752,7 +942,6 @@ def _extractErrorMessage(payload: Any) -> str:
 				message = inner.strip()
 		provider = metadata.get("provider_name")
 		if message and provider:
-			# Translators: {message} is an error, {provider} the company that sent it.
 			message = _("{message} (reported by {provider})").format(message=message, provider=provider)
 		if message:
 			return message
@@ -783,7 +972,6 @@ def _raiseForHttpError(code: int, message: str):
 		)
 	if code == 402:
 		raise AiAssistantError(_withDetail(
-			# Translators: Reported when the account has run out of credit.
 			_("Your account does not have enough credit. Add credit, or lower the maximum response length."),
 			message,
 		))
@@ -794,7 +982,6 @@ def _raiseForHttpError(code: int, message: str):
 		))
 	if code == 404:
 		raise AiAssistantError(_withDetail(
-			# Translators: Reported when the service does not know the chosen model.
 			_("The model was not found. Choose another model, or check the custom model name."),
 			message,
 		))
@@ -813,7 +1000,6 @@ def _raiseForHttpError(code: int, message: str):
 			message,
 		))
 	raise AiAssistantError(
-		# Translators: {code} is an HTTP status code, {message} the service's explanation.
 		_("The AI service returned an error {code}. {message}").format(
 			code=code, message=message or _("No further detail was given.")
 		)
@@ -821,11 +1007,7 @@ def _raiseForHttpError(code: int, message: str):
 
 
 def _sendRequest(request: urllib.request.Request, timeout: int) -> Any:
-	"""Send ``request`` and decode the JSON reply.
-
-	Every network and protocol failure is converted into an
-	:class:`AiAssistantError` carrying a sentence worth speaking aloud.
-	"""
+	"""Send ``request`` and decode the JSON reply."""
 	request.add_header("Accept", "application/json")
 	request.add_header("User-Agent", USER_AGENT)
 	try:
@@ -848,7 +1030,6 @@ def _sendRequest(request: urllib.request.Request, timeout: int) -> Any:
 				_("The request timed out. Try a longer timeout in settings, or a shorter selection.")
 			)
 		raise AiAssistantError(
-			# Translators: {reason} explains why the connection failed.
 			_("Could not reach the AI service. Check your internet connection. {reason}").format(
 				reason=reason
 			)
@@ -868,8 +1049,6 @@ def postJson(url: str, headers: Dict[str, str], payload: Dict[str, Any], timeout
 	response = _sendRequest(request, timeout)
 	if not isinstance(response, dict):
 		raise AiAssistantError(_("The AI service sent a reply that could not be understood."))
-	# Some services, OpenRouter among them, report a failure with a successful
-	# status and an error object in the body.
 	if response.get("error") and not (response.get("choices") or response.get("content")):
 		raise AiAssistantError(_withDetail(
 			_("The AI service could not answer."),
@@ -898,7 +1077,6 @@ def _readChatCompletion(response: Dict[str, Any]) -> str:
 	message = choice.get("message") or {}
 	content = message.get("content")
 	if isinstance(content, list):
-		# Some deployments return the newer list-of-blocks content shape.
 		content = _joinTextParts([
 			block.get("text", "") for block in content if isinstance(block, dict)
 		])
@@ -916,19 +1094,33 @@ def _readChatCompletion(response: Dict[str, Any]) -> str:
 		refusal = message.get("refusal")
 		if refusal:
 			raise AiAssistantError(
-				# Translators: {reason} is the service's explanation for declining.
 				_("The model declined to answer. {reason}").format(reason=refusal)
 			)
 		raise AiAssistantError(_("The AI service returned an empty answer."))
 	return content
 
 
-def _openAiMessages(systemPrompt: str, messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
-	"""Prefix the conversation with the system prompt in OpenAI's shape."""
-	result: List[Dict[str, str]] = []
+def _openAiMessages(systemPrompt: str, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+	"""Format text and multimodal messages in OpenAI chat completions shape."""
+	result: List[Dict[str, Any]] = []
 	if systemPrompt:
 		result.append({"role": "system", "content": systemPrompt})
-	result.extend({"role": m["role"], "content": m["content"]} for m in messages)
+	for message in messages:
+		images = message.get("images") or []
+		if not images:
+			result.append({"role": message["role"], "content": message["content"]})
+			continue
+		contentParts: List[Dict[str, Any]] = []
+		if message.get("content"):
+			contentParts.append({"type": "text", "text": message["content"]})
+		for img in images:
+			if isinstance(img, dict) and img.get("data"):
+				mime = img.get("mimeType") or "image/png"
+				contentParts.append({
+					"type": "image_url",
+					"image_url": {"url": "data:{0};base64,{1}".format(mime, img["data"])},
+				})
+		result.append({"role": message["role"], "content": contentParts})
 	return result
 
 
@@ -937,7 +1129,7 @@ def callOpenAiCompatible(
 	apiKey: str,
 	modelInfo: Dict[str, Any],
 	systemPrompt: str,
-	messages: List[Dict[str, str]],
+	messages: List[Dict[str, Any]],
 	settings: Dict[str, Any],
 ) -> str:
 	"""Call any service that speaks the OpenAI chat completions protocol."""
@@ -965,16 +1157,10 @@ def callOpenRouter(
 	apiKey: str,
 	modelInfo: Dict[str, Any],
 	systemPrompt: str,
-	messages: List[Dict[str, str]],
+	messages: List[Dict[str, Any]],
 	settings: Dict[str, Any],
 ) -> str:
-	"""Call OpenRouter, which relays the request to the model's own provider.
-
-	OpenRouter takes one request shape for every model and converts it for the
-	provider behind it, so the per model quirks the direct providers need
-	(which token field, whether a temperature is allowed) are handled there.
-	Reasoning effort is sent in OpenRouter's own ``reasoning`` object.
-	"""
+	"""Call OpenRouter, which relays the request to the model's own provider."""
 	payload: Dict[str, Any] = {
 		"model": modelInfo["id"],
 		"messages": _openAiMessages(systemPrompt, messages),
@@ -985,14 +1171,11 @@ def callOpenRouter(
 	if modelInfo["effort"] == "openrouter":
 		effort = resolveEffort(modelInfo, settings["reasoningEffort"])
 		if effort:
-			# The reasoning still happens; it is simply not sent back, since
-			# only the answer is ever shown or spoken.
 			payload["reasoning"] = {"effort": effort, "exclude": True}
 	response = postJson(
 		OPENROUTER_CHAT_URL,
 		{
 			"Authorization": "Bearer {0}".format(apiKey),
-			# Optional attribution headers OpenRouter uses to name the app.
 			"HTTP-Referer": ADDON_URL,
 			"X-Title": "Genius AI Assistant for NVDA",
 		},
@@ -1002,26 +1185,49 @@ def callOpenRouter(
 	return _readChatCompletion(response)
 
 
+def _anthropicMessages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+	"""Format text and image messages for Anthropic's messages API."""
+	formatted: List[Dict[str, Any]] = []
+	for message in messages:
+		images = message.get("images") or []
+		if not images:
+			formatted.append({"role": message["role"], "content": message["content"]})
+			continue
+		blocks: List[Dict[str, Any]] = []
+		for img in images:
+			if isinstance(img, dict) and img.get("data"):
+				blocks.append({
+					"type": "image",
+					"source": {
+						"type": "base64",
+						"media_type": img.get("mimeType") or "image/png",
+						"data": img["data"],
+					},
+				})
+		if message.get("content"):
+			blocks.append({"type": "text", "text": message["content"]})
+		formatted.append({"role": message["role"], "content": blocks})
+	return formatted
+
+
 def callAnthropic(
 	apiKey: str,
 	modelInfo: Dict[str, Any],
 	systemPrompt: str,
-	messages: List[Dict[str, str]],
+	messages: List[Dict[str, Any]],
 	settings: Dict[str, Any],
 ) -> str:
 	"""Call the Anthropic messages API."""
 	payload: Dict[str, Any] = {
 		"model": modelInfo["id"],
 		"max_tokens": resolveOutputTokens(modelInfo, settings["maxTokens"]),
-		"messages": [{"role": m["role"], "content": m["content"]} for m in messages],
+		"messages": _anthropicMessages(messages),
 	}
 	if systemPrompt:
 		payload["system"] = systemPrompt
 	if modelInfo["temperature"]:
 		payload["temperature"] = settings["temperature"]
 	if modelInfo["effort"] == "anthropic":
-		# Current Claude models reason by default. Effort keeps that affordable
-		# and, more importantly for a screen reader, keeps the wait short.
 		effort = resolveEffort(modelInfo, settings["reasoningEffort"])
 		if effort:
 			payload["output_config"] = {"effort": effort}
@@ -1036,8 +1242,6 @@ def callAnthropic(
 	blocks = response.get("content") or []
 	if isinstance(blocks, str):
 		return blocks.strip()
-	# Skip thinking blocks. Reading content[0] blindly broke on every reasoning
-	# model, because the first block is the model's reasoning, not the answer.
 	text = _joinTextParts([
 		block.get("text", "")
 		for block in blocks
@@ -1052,11 +1256,33 @@ def callAnthropic(
 	return text
 
 
+def _geminiContents(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+	"""Format text and image messages for Gemini generateContent."""
+	contents: List[Dict[str, Any]] = []
+	for message in messages:
+		parts: List[Dict[str, Any]] = []
+		if message.get("content"):
+			parts.append({"text": message["content"]})
+		for img in message.get("images") or ():
+			if isinstance(img, dict) and img.get("data"):
+				parts.append({
+					"inline_data": {
+						"mime_type": img.get("mimeType") or "image/png",
+						"data": img["data"],
+					}
+				})
+		contents.append({
+			"role": "model" if message["role"] == "assistant" else "user",
+			"parts": parts or [{"text": ""}],
+		})
+	return contents
+
+
 def callGemini(
 	apiKey: str,
 	modelInfo: Dict[str, Any],
 	systemPrompt: str,
-	messages: List[Dict[str, str]],
+	messages: List[Dict[str, Any]],
 	settings: Dict[str, Any],
 ) -> str:
 	"""Call the Google Gemini generateContent endpoint."""
@@ -1069,20 +1295,11 @@ def callGemini(
 		if effort:
 			generationConfig["thinkingConfig"] = {"thinkingLevel": effort}
 	payload: Dict[str, Any] = {
-		"contents": [
-			{
-				# Gemini calls the assistant side of a conversation "model".
-				"role": "model" if m["role"] == "assistant" else "user",
-				"parts": [{"text": m["content"]}],
-			}
-			for m in messages
-		],
+		"contents": _geminiContents(messages),
 		"generationConfig": generationConfig,
 	}
 	if systemPrompt:
 		payload["systemInstruction"] = {"parts": [{"text": systemPrompt}]}
-	# The key travels in a header rather than the query string, so it cannot
-	# leak into the NVDA log through a URL in an error message.
 	url = "https://generativelanguage.googleapis.com/v1beta/models/{0}:generateContent".format(
 		urllib.parse.quote(modelInfo["id"], safe="")
 	)
@@ -1090,7 +1307,6 @@ def callGemini(
 	feedback = response.get("promptFeedback") or {}
 	if feedback.get("blockReason"):
 		raise AiAssistantError(
-			# Translators: {reason} is Google's machine readable block reason.
 			_("Google blocked this request. Reason: {reason}").format(reason=feedback["blockReason"])
 		)
 	candidates = response.get("candidates") or []
@@ -1098,7 +1314,6 @@ def callGemini(
 		raise AiAssistantError(_("The AI service returned no answer."))
 	candidate = candidates[0]
 	parts = (candidate.get("content") or {}).get("parts") or []
-	# Thought summaries, when present, are flagged and are not the answer.
 	text = _joinTextParts([
 		part.get("text", "") for part in parts if isinstance(part, dict) and not part.get("thought")
 	])
@@ -1118,7 +1333,7 @@ def callCohere(
 	apiKey: str,
 	modelInfo: Dict[str, Any],
 	systemPrompt: str,
-	messages: List[Dict[str, str]],
+	messages: List[Dict[str, Any]],
 	settings: Dict[str, Any],
 ) -> str:
 	"""Call the Cohere version 2 chat API."""
@@ -1149,20 +1364,64 @@ def callCohere(
 	return text
 
 
+def callAntigravity(
+	modelInfo: Dict[str, Any],
+	systemPrompt: str,
+	messages: List[Dict[str, Any]],
+	settings: Dict[str, Any],
+	isCancelled: Optional[Callable[[], bool]] = None,
+) -> str:
+	"""Call the user's Google Antigravity plan via official ``agy acp``."""
+	effort = resolveEffort(modelInfo, settings["reasoningEffort"])
+	try:
+		return planAuth.callAntigravityAcp(
+			modelId=modelInfo["id"],
+			effort=effort,
+			systemPrompt=systemPrompt,
+			messages=messages,
+			timeout=settings["requestTimeout"],
+			configuredPath=settings.get("antigravityCliPath") or "",
+			isCancelled=isCancelled,
+		)
+	except planAuth.PlanAuthError as e:
+		raise AiAssistantError(str(e))
+
+
+def callChatGpt(
+	modelInfo: Dict[str, Any],
+	systemPrompt: str,
+	messages: List[Dict[str, Any]],
+	settings: Dict[str, Any],
+	isCancelled: Optional[Callable[[], bool]] = None,
+) -> str:
+	"""Call the user's ChatGPT plan via Sign in with ChatGPT OAuth or Codex CLI."""
+	effort = resolveEffort(modelInfo, settings["reasoningEffort"])
+	try:
+		return planAuth.callChatGptPlan(
+			tokenPath=settings.get("chatgptTokenPath") or getChatGptTokenPath(),
+			authMode=settings.get("chatgptAuthMode") or "auto",
+			modelId=modelInfo["id"],
+			effort=effort,
+			systemPrompt=systemPrompt,
+			messages=messages,
+			timeout=settings["requestTimeout"],
+			codexPath=settings.get("codexCliPath") or "",
+			isCancelled=isCancelled,
+		)
+	except planAuth.PlanAuthError as e:
+		raise AiAssistantError(str(e))
+
+
 def requestCompletion(
 	serviceId: str,
 	modelInfo: Dict[str, Any],
 	apiKey: str,
 	systemPrompt: str,
-	messages: List[Dict[str, str]],
+	messages: List[Dict[str, Any]],
 	settings: Dict[str, Any],
+	isCancelled: Optional[Callable[[], bool]] = None,
 ) -> str:
-	"""Dispatch one completion request to the configured provider.
-
-	``messages`` is the whole conversation so far, as a list of
-	``{"role": "user" or "assistant", "content": text}``, ending with the
-	user's newest message.
-	"""
+	"""Dispatch one text or multimodal completion request to the configured provider."""
 	if serviceId == "openai":
 		return callOpenAiCompatible(
 			"https://api.openai.com/v1/chat/completions",
@@ -1172,6 +1431,8 @@ def requestCompletion(
 			messages,
 			settings,
 		)
+	if serviceId == "chatgpt":
+		return callChatGpt(modelInfo, systemPrompt, messages, settings, isCancelled=isCancelled)
 	if serviceId == "xai":
 		return callOpenAiCompatible(
 			"https://api.x.ai/v1/chat/completions",
@@ -1187,24 +1448,22 @@ def requestCompletion(
 		return callAnthropic(apiKey, modelInfo, systemPrompt, messages, settings)
 	if serviceId == "gemini":
 		return callGemini(apiKey, modelInfo, systemPrompt, messages, settings)
+	if serviceId == "antigravity":
+		return callAntigravity(modelInfo, systemPrompt, messages, settings, isCancelled=isCancelled)
 	if serviceId == "cohere":
 		return callCohere(apiKey, modelInfo, systemPrompt, messages, settings)
 	raise AiAssistantError(_("No AI service is configured."))
 
 
 class Conversation:
-	"""One exchange with a model, kept so follow-up questions have context.
-
-	The service, model, key and settings are fixed when the conversation
-	starts, so changing settings mid conversation cannot mix two models.
-	"""
+	"""One exchange with a model, kept so follow-up questions have context."""
 
 	def __init__(self, serviceId: str, modelInfo: Dict[str, Any], apiKey: str, settings: Dict[str, Any]):
 		self.serviceId = serviceId
 		self.modelInfo = modelInfo
 		self.apiKey = apiKey
 		self.settings = settings
-		self.messages: List[Dict[str, str]] = []
+		self.messages: List[Dict[str, Any]] = []
 
 
 def _isAlive(window: Optional[wx.Window]) -> bool:
@@ -1216,13 +1475,7 @@ def _isAlive(window: Optional[wx.Window]) -> bool:
 
 
 class ResponseWindow(wx.Frame):
-	"""A window showing an answer, with a field for follow-up questions.
-
-	The answer field is read only and navigable by caret, so NVDA can read it
-	line by line, word by word or character by character. Each follow-up and
-	its answer are added below the earlier ones, and the caret is placed at the
-	start of the newest answer. Escape closes the window from any control.
-	"""
+	"""A window showing an answer, with a field for follow-up questions."""
 
 	def __init__(self, conversation: Conversation, text: str, onFollowUp: Callable, title: str):
 		super(ResponseWindow, self).__init__(
@@ -1233,7 +1486,6 @@ class ResponseWindow(wx.Frame):
 		)
 		self.conversation = conversation
 		self._onFollowUp = onFollowUp
-		#: The newest answer, which the copy button copies.
 		self.latestAnswer = text
 		panel = wx.Panel(self)
 		sizer = wx.BoxSizer(wx.VERTICAL)
@@ -1242,17 +1494,14 @@ class ResponseWindow(wx.Frame):
 			value=text,
 			style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2,
 		)
-		# Translators: The accessible name of the read only answer field.
 		self.outputCtrl.SetName(_("AI response"))
 		self.outputCtrl.Bind(wx.EVT_KEY_DOWN, self.onOutputKeyDown)
 		sizer.Add(self.outputCtrl, proportion=1, flag=wx.EXPAND | wx.ALL, border=8)
 
 		followUpSizer = wx.BoxSizer(wx.HORIZONTAL)
-		# Translators: The label of the field for asking a follow-up question.
 		followUpLabel = wx.StaticText(panel, label=_("Ask a &follow-up question, then press Enter:"))
 		self.followUpEdit = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
 		self.followUpEdit.Bind(wx.EVT_TEXT_ENTER, self.onSend)
-		# Translators: A button that sends the follow-up question.
 		self.sendButton = wx.Button(panel, label=_("&Send"))
 		self.sendButton.Bind(wx.EVT_BUTTON, self.onSend)
 		followUpSizer.Add(followUpLabel, flag=wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, border=8)
@@ -1261,18 +1510,14 @@ class ResponseWindow(wx.Frame):
 		sizer.Add(followUpSizer, flag=wx.EXPAND | wx.LEFT | wx.RIGHT, border=8)
 
 		buttons = wx.BoxSizer(wx.HORIZONTAL)
-		# Translators: A button that puts the newest answer on the clipboard.
 		self.copyButton = wx.Button(panel, label=_("&Copy answer to clipboard"))
 		self.copyButton.Bind(wx.EVT_BUTTON, self.onCopy)
-		# Translators: A button that closes the answer window.
 		self.closeButton = wx.Button(panel, wx.ID_CLOSE, label=_("Cl&ose"))
 		self.closeButton.Bind(wx.EVT_BUTTON, lambda evt: self.Close())
 		buttons.Add(self.copyButton, flag=wx.RIGHT, border=8)
 		buttons.Add(self.closeButton)
 		sizer.Add(buttons, flag=wx.ALL | wx.ALIGN_RIGHT, border=8)
 		panel.SetSizer(sizer)
-		# Escape used to work only while the answer field had focus. A char
-		# hook on the frame sees it whichever control is focused.
 		self.Bind(wx.EVT_CHAR_HOOK, self.onCharHook)
 		self.Bind(wx.EVT_CLOSE, self.onClose)
 		self.outputCtrl.SetInsertionPoint(0)
@@ -1288,8 +1533,6 @@ class ResponseWindow(wx.Frame):
 		event.Skip()
 
 	def onOutputKeyDown(self, event: wx.KeyEvent):
-		# Handled here rather than with an accelerator, so control+c in the
-		# follow-up field still copies that field's own selection.
 		if event.GetKeyCode() == ord("C") and event.ControlDown() and not event.ShiftDown():
 			self.onCopy(event)
 			return
@@ -1307,7 +1550,6 @@ class ResponseWindow(wx.Frame):
 	def onSend(self, event):
 		question = self.followUpEdit.GetValue().strip()
 		if not question:
-			# Translators: Spoken when the follow-up field is empty.
 			ui.message(_("Type a question first."))
 			self.followUpEdit.SetFocus()
 			return
@@ -1317,7 +1559,6 @@ class ResponseWindow(wx.Frame):
 	def appendAnswer(self, question: str, answer: str):
 		"""Add a follow-up and its answer, and move the caret to the answer."""
 		self.latestAnswer = answer
-		# Translators: Introduces the user's own follow-up question in the transcript.
 		heading = _("You asked: {question}").format(question=question)
 		self.outputCtrl.AppendText("\n\n{0}\n\n".format(heading))
 		answerStart = self.outputCtrl.GetLastPosition()
@@ -1341,7 +1582,6 @@ class TextDialog(wx.Dialog):
 		self.textCtrl = wx.TextCtrl(self, value=text, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2)
 		self.textCtrl.SetName(title)
 		sizer.Add(self.textCtrl, proportion=1, flag=wx.EXPAND | wx.ALL, border=8)
-		# Translators: Closes the explanation window.
 		closeButton = wx.Button(self, wx.ID_CLOSE, label=_("&Close"))
 		closeButton.Bind(wx.EVT_BUTTON, lambda evt: self.EndModal(wx.ID_CLOSE))
 		self.SetEscapeId(wx.ID_CLOSE)
@@ -1355,18 +1595,15 @@ class TextDialog(wx.Dialog):
 def copyToClipboard(text: str) -> bool:
 	"""Put ``text`` on the clipboard from the main thread and announce the result."""
 	if not text:
-		# Translators: Spoken when there was nothing to copy.
 		ui.message(_("Nothing to copy."))
 		return False
 	try:
 		api.copyToClip(text)
 	except Exception:
 		log.error("AI Assistant: could not copy the response to the clipboard", exc_info=True)
-		# Translators: Spoken when the clipboard could not be written to.
 		ui.message(_("Could not copy to the clipboard."))
 		return False
 	ui.message(
-		# Translators: {count} is the number of characters copied.
 		_("Response copied to clipboard, {count} characters.").format(count=len(text))
 	)
 	return True
@@ -1375,14 +1612,7 @@ def copyToClipboard(text: str) -> bool:
 if hasattr(wx, "Accessible"):
 
 	class _DescribedAccessible(wx.Accessible):
-		"""Give a control an accessible description and leave the rest native.
-
-		NVDA reads the description after the control's name and value when it
-		gains focus, as long as "Report object descriptions" is on, which it is
-		by default. Every other property returns "not implemented", which makes
-		wx fall back to the control's standard accessible object, so labels and
-		values are untouched.
-		"""
+		"""Give a control an accessible description and leave the rest native."""
 
 		def __init__(self, window: wx.Window, description: str):
 			super(_DescribedAccessible, self).__init__(window)
@@ -1393,7 +1623,7 @@ if hasattr(wx, "Accessible"):
 				return (wx.ACC_OK, self._description)
 			return (wx.ACC_NOT_IMPLEMENTED, "")
 
-else:  # pragma: no cover - every NVDA build ships wx with accessibility.
+else:  # pragma: no cover
 	_DescribedAccessible = None
 
 
@@ -1413,8 +1643,6 @@ def loadServiceModels(conf) -> Dict[str, Dict[str, str]]:
 				}
 	current = conf["apiService"]
 	if current in PROVIDERS and current not in result:
-		# Settings saved before this version had a single model and custom
-		# model. They belong to whichever service was active at the time.
 		result[current] = {"model": conf["selectedModel"], "custom": conf["customModel"]}
 	return result
 
@@ -1422,9 +1650,7 @@ def loadServiceModels(conf) -> Dict[str, Dict[str, str]]:
 class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 	"""The AI Assistant category of NVDA's settings dialog."""
 
-	# Translators: The title of the add-on's settings category.
 	title = _("AI Assistant")
-	# Translators: Read when the settings category is opened.
 	panelDescription = _(
 		"Most settings are explained when they get focus. "
 		"Use the Explain these settings button at the end for all the explanations at once."
@@ -1434,12 +1660,11 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 		helper = guiHelper.BoxSizerHelper(self, sizer=settingsSizer)
 		conf = config.conf[CONFIG_SECTION]
 		self.modelIds: List[str] = []
-		#: (label, explanation) pairs, in panel order, for the explain button.
-		self._explanations: List[tuple] = []
+		self._explanations: List[Tuple[str, str]] = []
 		self._serviceModels = loadServiceModels(conf)
 		self._fetching = False
+		self._authBusy = False
 
-		# Translators: A combo box listing the available AI services.
 		serviceLabel = _("AI &service:")
 		self.serviceChoice = helper.addLabeledControl(
 			serviceLabel,
@@ -1451,22 +1676,20 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 		self.serviceChoice.Bind(wx.EVT_CHOICE, self.onServiceChange)
 		self._shownService = currentService
 		self._explain(self.serviceChoice, serviceLabel, _(
-			"The company whose AI answers your questions. You need an API key for the one you choose. "
-			"OpenRouter is a single account that gives access to models from OpenAI, Anthropic, Google, "
-			"xAI, DeepSeek, Meta and many others, so it is the easiest way to try new models."
+			"The company or subscription plan whose AI answers your questions and describes images. "
+			"Choose Google Antigravity plan or ChatGPT plan to sign in with your subscription without "
+			"an API key, or choose an API key provider such as OpenAI, Anthropic, Google, xAI, Cohere "
+			"or OpenRouter."
 		))
 
-		# Translators: A combo box listing the models offered by the chosen service.
 		modelLabel = _("&Model:")
 		self.modelChoice = helper.addLabeledControl(modelLabel, wx.Choice, choices=[])
 		self.modelChoice.Bind(wx.EVT_CHOICE, self.onModelChange)
 		self._explain(self.modelChoice, modelLabel, _(
-			"Which model answers. The best all round choice is first. Each service remembers its own "
-			"model, so switching service and back keeps your choice. The description field below says "
-			"what the highlighted model is good at."
+			"Which model answers. Each service remembers its own model, so switching service and back "
+			"keeps your choice. The description field below says what the highlighted model is good at."
 		))
 
-		# Translators: A read only field describing the highlighted model.
 		self.modelDescription = helper.addLabeledControl(
 			_("Model &description:"),
 			wx.TextCtrl,
@@ -1474,42 +1697,35 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			size=(-1, 64),
 		)
 
-		# Translators: A button that downloads OpenRouter's full list of models.
-		fetchLabel = _("&Fetch the full model list from OpenRouter")
+		fetchLabel = _("&Refresh available models for this service")
 		self.fetchButton = helper.addItem(wx.Button(self, label=fetchLabel))
 		self.fetchButton.Bind(wx.EVT_BUTTON, self.onFetchModels)
 		self._explain(self.fetchButton, fetchLabel, _(
-			"Only for OpenRouter. Downloads OpenRouter's current list of several hundred models and adds "
-			"them to the model list, after the recommended ones, in alphabetical order. Brand new models "
-			"appear here the day they are released. No key is needed and nothing about you is sent."
+			"Available for OpenRouter, Google Antigravity plan, and ChatGPT plan. Downloads or queries "
+			"the live list of models available for the chosen service and adds them to the model list."
 		))
 
-		# Translators: A field for a model name the add-on does not list yet.
 		customLabel = _("C&ustom model name for this service (leave empty to use the model above):")
 		self.customModelEdit = helper.addLabeledControl(customLabel, wx.TextCtrl)
 		self._explain(self.customModelEdit, customLabel, _(
 			"Type the exact name of a model to use it instead of the one chosen above, for example a model "
-			"released after this version of the add-on. It applies only to the service chosen above. "
-			"For OpenRouter, use the company/model form, such as anthropic/claude-opus-5.5."
+			"released after this version of the add-on. It applies only to the service chosen above."
 		))
 
+		self._makePlanAccountControls(helper, conf)
 		self._makeApiKeyControls(helper, conf)
 		self._makePromptControls(helper, conf)
 		self._makeGenerationControls(helper, conf)
 		self._makeBehaviourControls(helper, conf)
 
-		# Translators: A button that shows an explanation of every setting.
 		self.explainButton = helper.addItem(wx.Button(self, label=_("&Explain these settings")))
 		self.explainButton.Bind(wx.EVT_BUTTON, self.onExplain)
 
 		self.refreshModels()
+		self.refreshPlanStatusesAsync()
 
 	def _explain(self, control: wx.Window, label: str, text: str):
-		"""Attach a plain language explanation to ``control``.
-
-		It is read by NVDA when the control gains focus, shown as a tooltip for
-		mouse users, and listed by the Explain these settings button.
-		"""
+		"""Attach a plain language explanation to ``control``."""
 		self._explanations.append((label, text))
 		try:
 			control.SetToolTip(text)
@@ -1521,13 +1737,211 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			except Exception:
 				log.debugWarning("AI Assistant: could not set an accessible description", exc_info=True)
 
-	def _makeApiKeyControls(self, helper, conf):
-		"""Build one masked field per provider, all visible at once.
+	def _makePlanAccountControls(self, helper, conf):
+		"""Build sign-in controls for Google Antigravity and ChatGPT plans."""
+		planSizer = wx.StaticBoxSizer(
+			wx.VERTICAL, self, label=_("Subscription plan sign-in (no API key needed)")
+		)
+		planBox = planSizer.GetStaticBox()
+		planHelper = guiHelper.BoxSizerHelper(planBox, sizer=planSizer)
+		helper.addItem(planSizer, flag=wx.EXPAND)
 
-		Showing every key avoids controls appearing and disappearing under the
-		user's focus, and lets one profile hold keys for several services.
-		"""
-		# Translators: The label of the group holding every API key field.
+		# Google Antigravity plan section.
+		agyStatusLabel = _("Google Antigravity plan status:")
+		self.agyStatusCtrl = planHelper.addLabeledControl(
+			agyStatusLabel,
+			wx.TextCtrl,
+			style=wx.TE_READONLY,
+		)
+		self.agyStatusCtrl.SetValue(_("Checking status..."))
+		self._explain(self.agyStatusCtrl, agyStatusLabel, _(
+			"Shows whether you are signed in to the official Google Antigravity CLI (agy). "
+			"This add-on connects to the unmodified Antigravity CLI over Google's official Agent Client "
+			"Protocol (ACP) so your Google Antigravity plan works without breaking Google's Terms of Service."
+		))
+
+		agyBtnSizer = wx.BoxSizer(wx.HORIZONTAL)
+		agySignInLabel = _("Sign in to Google &Antigravity")
+		self.agySignInBtn = wx.Button(planBox, label=agySignInLabel)
+		self.agySignInBtn.Bind(wx.EVT_BUTTON, self.onAntigravitySignIn)
+		self._explain(self.agySignInBtn, agySignInLabel, _(
+			"Opens Google's official sign-in flow through the Antigravity CLI so you can use Gemini 4 "
+			"Neon, Carbon, Helium and Hydrogen vision models with your Antigravity plan."
+		))
+		agySignOutLabel = _("Sign out of Google Antigravity")
+		self.agySignOutBtn = wx.Button(planBox, label=agySignOutLabel)
+		self.agySignOutBtn.Bind(wx.EVT_BUTTON, self.onAntigravitySignOut)
+		self._explain(self.agySignOutBtn, agySignOutLabel, _(
+			"Signs out of Google Antigravity on this computer via the official agy logout command."
+		))
+		agyBtnSizer.Add(self.agySignInBtn, flag=wx.RIGHT, border=8)
+		agyBtnSizer.Add(self.agySignOutBtn)
+		planHelper.addItem(agyBtnSizer)
+
+		# ChatGPT plan section.
+		modeLabel = _("ChatGPT plan connection method:")
+		self.chatgptModeChoice = planHelper.addLabeledControl(
+			modeLabel,
+			wx.Choice,
+			choices=[
+				_("Automatic (Sign in with ChatGPT browser OAuth, or Codex CLI)"),
+				_("Sign in with ChatGPT (Browser OAuth)"),
+				_("OpenAI Codex CLI (codex login)"),
+			],
+		)
+		currentMode = conf["chatgptAuthMode"] if conf["chatgptAuthMode"] in CHATGPT_AUTH_MODES else "auto"
+		self.chatgptModeChoice.SetSelection(CHATGPT_AUTH_MODES.index(currentMode))
+		self.chatgptModeChoice.Bind(wx.EVT_CHOICE, lambda evt: self.refreshPlanStatusesAsync())
+		self._explain(self.chatgptModeChoice, modeLabel, _(
+			"How the add-on connects to your ChatGPT Plus, Pro, Team or Enterprise plan. Automatic uses "
+			"OpenAI's official Sign in with ChatGPT browser OAuth if signed in, or your official OpenAI "
+			"Codex CLI login if installed."
+		))
+
+		chatgptStatusLabel = _("ChatGPT plan status:")
+		self.chatgptStatusCtrl = planHelper.addLabeledControl(
+			chatgptStatusLabel,
+			wx.TextCtrl,
+			style=wx.TE_READONLY,
+		)
+		self.chatgptStatusCtrl.SetValue(_("Checking status..."))
+		self._explain(self.chatgptStatusCtrl, chatgptStatusLabel, _(
+			"Shows whether you are connected to your ChatGPT subscription plan via Sign in with ChatGPT "
+			"or the official OpenAI Codex CLI."
+		))
+
+		cgBtnSizer = wx.BoxSizer(wx.HORIZONTAL)
+		cgSignInLabel = _("Sign in with Chat&GPT")
+		self.chatgptSignInBtn = wx.Button(planBox, label=cgSignInLabel)
+		self.chatgptSignInBtn.Bind(wx.EVT_BUTTON, self.onChatGptSignIn)
+		self._explain(self.chatgptSignInBtn, cgSignInLabel, _(
+			"Opens OpenAI's official Sign in with ChatGPT page in your browser (or Codex CLI login when "
+			"Codex CLI mode is chosen) so you can use your ChatGPT subscription without an API key."
+		))
+		cgSignOutLabel = _("Sign out of ChatGPT")
+		self.chatgptSignOutBtn = wx.Button(planBox, label=cgSignOutLabel)
+		self.chatgptSignOutBtn.Bind(wx.EVT_BUTTON, self.onChatGptSignOut)
+		self._explain(self.chatgptSignOutBtn, cgSignOutLabel, _(
+			"Revokes and removes your saved Sign in with ChatGPT credentials on this computer."
+		))
+		cgBtnSizer.Add(self.chatgptSignInBtn, flag=wx.RIGHT, border=8)
+		cgBtnSizer.Add(self.chatgptSignOutBtn)
+		planHelper.addItem(cgBtnSizer)
+
+	def _getSelectedChatGptMode(self) -> str:
+		idx = self.chatgptModeChoice.GetSelection()
+		if 0 <= idx < len(CHATGPT_AUTH_MODES):
+			return CHATGPT_AUTH_MODES[idx]
+		return "auto"
+
+	def refreshPlanStatusesAsync(self):
+		"""Query Antigravity and ChatGPT sign-in status off the UI thread."""
+		conf = config.conf[CONFIG_SECTION]
+		agyPath = conf["antigravityCliPath"]
+		codexPath = conf["codexCliPath"]
+		tokenPath = getChatGptTokenPath()
+		mode = self._getSelectedChatGptMode()
+
+		def _check():
+			_, agyMsg = planAuth.getAntigravityStatus(agyPath)
+			_, cgMsg = planAuth.getChatGptPlanStatus(tokenPath, mode, codexPath)
+			wx.CallAfter(self._applyPlanStatuses, agyMsg, cgMsg)
+
+		threading.Thread(target=_check, name="AiAssistantPlanStatus", daemon=True).start()
+
+	def _applyPlanStatuses(self, agyMsg: str, cgMsg: str):
+		if not _isAlive(self):
+			return
+		self.agyStatusCtrl.SetValue(agyMsg)
+		self.chatgptStatusCtrl.SetValue(cgMsg)
+
+	def _runAuthTask(self, startMessage: str, task: Callable[[], str]):
+		if self._authBusy:
+			ui.message(_("A sign-in or sign-out action is already in progress. Please wait."))
+			return
+		self._authBusy = True
+		ui.message(startMessage)
+
+		def _worker():
+			try:
+				resultMsg = task()
+				wx.CallAfter(self._finishAuthTask, resultMsg, None)
+			except planAuth.PlanAuthError as e:
+				wx.CallAfter(self._finishAuthTask, "", str(e))
+			except Exception as e:
+				log.error("AI Assistant: plan authentication error", exc_info=True)
+				wx.CallAfter(self._finishAuthTask, "", str(e))
+
+		threading.Thread(target=_worker, name="AiAssistantPlanAuth", daemon=True).start()
+
+	def _finishAuthTask(self, successMsg: str, errorMsg: Optional[str]):
+		if not _isAlive(self):
+			return
+		self._authBusy = False
+		if errorMsg:
+			ui.message(errorMsg)
+		elif successMsg:
+			ui.message(successMsg)
+		self.refreshPlanStatusesAsync()
+
+	def onAntigravitySignIn(self, event):
+		agyPath = config.conf[CONFIG_SECTION]["antigravityCliPath"]
+		self._runAuthTask(
+			_("Opening Google Antigravity sign-in in your browser. Complete sign-in there."),
+			lambda: planAuth.signInAntigravity(agyPath),
+		)
+
+	def onAntigravitySignOut(self, event):
+		agyPath = config.conf[CONFIG_SECTION]["antigravityCliPath"]
+
+		def _logout() -> str:
+			planAuth.signOutAntigravity(agyPath)
+			return _("Signed out of Google Antigravity.")
+
+		self._runAuthTask(_("Signing out of Google Antigravity."), _logout)
+
+	def onChatGptSignIn(self, event):
+		conf = config.conf[CONFIG_SECTION]
+		mode = self._getSelectedChatGptMode()
+		codexPath = conf["codexCliPath"]
+		tokenPath = getChatGptTokenPath()
+		hostId = planAuth.ensureHostId(conf["chatgptHostId"])
+		if hostId != conf["chatgptHostId"]:
+			conf["chatgptHostId"] = hostId
+
+		if mode == "codex":
+			self._runAuthTask(
+				_("Opening OpenAI Codex CLI sign-in in your browser. Complete sign-in there."),
+				lambda: planAuth.signInCodex(codexPath),
+			)
+			return
+
+		def _oauthLogin() -> str:
+			record = planAuth.signInChatGptOAuth(tokenPath, hostId)
+			label = record.get("email") or record.get("name") or _("your ChatGPT account")
+			return _("Signed in with ChatGPT ({account}).").format(account=label)
+
+		self._runAuthTask(
+			_("Opening Sign in with ChatGPT in your browser. Approve access there to return to NVDA."),
+			_oauthLogin,
+		)
+
+	def onChatGptSignOut(self, event):
+		mode = self._getSelectedChatGptMode()
+		codexPath = config.conf[CONFIG_SECTION]["codexCliPath"]
+		tokenPath = getChatGptTokenPath()
+
+		def _logout() -> str:
+			if mode == "codex":
+				planAuth.signOutCodex(codexPath)
+			else:
+				planAuth.signOutChatGptOAuth(tokenPath)
+			return _("Signed out of ChatGPT.")
+
+		self._runAuthTask(_("Signing out of ChatGPT."), _logout)
+
+	def _makeApiKeyControls(self, helper, conf):
+		"""Build one masked field per API-key provider, all visible at once."""
 		keysSizer = wx.StaticBoxSizer(wx.VERTICAL, self, label=_("API keys"))
 		keysBox = keysSizer.GetStaticBox()
 		keysHelper = guiHelper.BoxSizerHelper(keysBox, sizer=keysSizer)
@@ -1535,34 +1949,34 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 		self.apiKeyEdits: Dict[str, wx.TextCtrl] = {}
 		for serviceId in PROVIDER_ORDER:
 			provider = PROVIDERS[serviceId]
+			keyOption = provider.get("keyOption")
+			if not keyOption:
+				continue
 			control = keysHelper.addLabeledControl(
 				provider["keyLabel"],
 				wx.TextCtrl,
 				style=wx.TE_PASSWORD,
 			)
-			control.SetValue(conf[provider["keyOption"]])
+			control.SetValue(conf[keyOption])
 			self.apiKeyEdits[serviceId] = control
 			self._explain(control, provider["keyLabel"], _(
-				# Translators: {service} is the name of an AI service.
 				"The secret key from your {service} account. Only needed if you use {service}. "
 				"It is stored in NVDA's settings on this computer and sent only to {service}."
 			).format(service=provider["label"]))
 
 	def _makePromptControls(self, helper, conf):
-		"""Build the two free text fields that steer how the model answers."""
-		# Translators: The label of the group holding the custom prompt fields.
+		"""Build the free text fields that steer text and image responses."""
 		promptSizer = wx.StaticBoxSizer(wx.VERTICAL, self, label=_("Custom prompts"))
 		promptBox = promptSizer.GetStaticBox()
 		promptHelper = guiHelper.BoxSizerHelper(promptBox, sizer=promptSizer)
 		helper.addItem(promptSizer, flag=wx.EXPAND)
 
-		# Translators: A multi line field holding standing instructions for the model.
 		systemLabel = _("Custom &instructions, sent with every request:")
 		self.systemPromptEdit = promptHelper.addLabeledControl(
 			systemLabel,
 			wx.TextCtrl,
 			style=wx.TE_MULTILINE,
-			size=(-1, 90),
+			size=(-1, 80),
 		)
 		self.systemPromptEdit.SetValue(conf["systemPrompt"])
 		self._explain(self.systemPromptEdit, systemLabel, _(
@@ -1570,25 +1984,35 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			"how long answers should be, or to avoid tables and bullet points. Leave empty for none."
 		))
 
-		# Translators: A multi line field holding a template wrapped around the selection.
 		templateLabel = _("&Prompt template. Use {text} where the selected text should go:")
 		self.promptTemplateEdit = promptHelper.addLabeledControl(
 			templateLabel,
 			wx.TextCtrl,
 			style=wx.TE_MULTILINE,
-			size=(-1, 90),
+			size=(-1, 80),
 		)
 		self.promptTemplateEdit.SetValue(conf["promptTemplate"])
 		self._explain(self.promptTemplateEdit, templateLabel, _(
 			"Turns control+shift+k into a fixed task. The words {text} are replaced by the text you "
-			"selected. For example: Translate into French: {text}. Without {text}, the template goes "
-			"above the selection. Leave empty to send the selection as it is. Typed questions and "
-			"follow-ups do not use the template."
+			"selected. Leave empty to send the selection as it is."
+		))
+
+		imagePromptLabel = _("Image description &prompt for control+shift+j (leave empty for default):")
+		self.imagePromptEdit = promptHelper.addLabeledControl(
+			imagePromptLabel,
+			wx.TextCtrl,
+			style=wx.TE_MULTILINE,
+			size=(-1, 80),
+		)
+		self.imagePromptEdit.SetValue(conf["imagePrompt"])
+		self._explain(self.imagePromptEdit, imagePromptLabel, _(
+			"Instructions sent with every image captured by control+shift+j. Leave empty to use the "
+			"built-in screen reader description prompt that reads visible text verbatim and describes "
+			"people, objects, colors and layout."
 		))
 
 	def _makeGenerationControls(self, helper, conf):
 		"""Build the numeric controls that shape the answer."""
-		# Translators: A spin control setting how long an answer may be.
 		tokensLabel = _("Maximum response &length in tokens (a token is about three quarters of a word):")
 		self.maxTokensEdit = helper.addLabeledControl(
 			tokensLabel,
@@ -1599,11 +2023,9 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 		)
 		self._explain(self.maxTokensEdit, tokensLabel, _(
 			"The longest answer allowed. 2048 tokens is roughly 1500 words. Models that reason are "
-			"always given at least 4096, because their hidden thinking uses the same allowance. "
-			"Raise this if answers stop part way through."
+			"always given at least 4096, because their hidden thinking uses the same allowance."
 		))
 
-		# Translators: A slider setting how creative the model should be.
 		creativityLabel = _("&Creativity, from 0 to 100:")
 		self.temperatureSlider = helper.addLabeledControl(
 			creativityLabel,
@@ -1614,24 +2036,18 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			style=wx.SL_HORIZONTAL | wx.SL_LABELS,
 		)
 		self._explain(self.temperatureSlider, creativityLabel, _(
-			"Also called temperature. Low values give focused, consistent answers, best for "
-			"facts, translation and proofreading. High values give more varied wording, better for "
-			"brainstorming. 70 is a good middle. Many newer reasoning models ignore this setting."
+			"Also called temperature. Low values give focused, consistent answers. High values give "
+			"more varied wording. Many newer reasoning models ignore this setting."
 		))
 
-		# Translators: A combo box choosing how hard reasoning models think.
 		effortLabel = _("&Reasoning effort, where the model supports it:")
 		self.effortChoice = helper.addLabeledControl(
 			effortLabel,
 			wx.Choice,
 			choices=[
-				# Translators: The quickest reasoning setting.
 				_("Low, fastest replies"),
-				# Translators: The second reasoning setting.
 				_("Medium"),
-				# Translators: The third reasoning setting.
 				_("High"),
-				# Translators: The most thorough reasoning setting.
 				_("Extra high, slowest and most thorough"),
 			],
 		)
@@ -1640,13 +2056,10 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			EFFORT_LEVELS.index(currentEffort) if currentEffort in EFFORT_LEVELS else 0
 		)
 		self._explain(self.effortChoice, effortLabel, _(
-			"Many newer models think privately before they answer. This sets how long. Low answers in a "
-			"few seconds and suits everyday questions. Higher levels help with hard problems, but take "
-			"longer and cost more. If a model does not offer the level chosen, the nearest lower one is "
-			"used. Models that do not reason ignore this."
+			"Many newer models think privately before they answer. Low answers quickly and suits "
+			"everyday questions and image descriptions. Higher levels help with hard problems."
 		))
 
-		# Translators: A spin control setting how long to wait for an answer.
 		timeoutLabel = _("Request &timeout in seconds:")
 		self.timeoutEdit = helper.addLabeledControl(
 			timeoutLabel,
@@ -1656,7 +2069,7 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			initial=conf["requestTimeout"],
 		)
 		self._explain(self.timeoutEdit, timeoutLabel, _(
-			"How long to wait for an answer before giving up. Raise it if long selections or high "
+			"How long to wait for an answer before giving up. Raise it if large images or high "
 			"reasoning effort keep timing out."
 		))
 
@@ -1670,49 +2083,37 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			return checkBox
 
 		self.readResponseCheckbox = addCheckBox(
-			# Translators: A check box controlling whether answers are spoken.
 			_("&Read the response aloud"),
 			conf["read_response"],
 			_("Speaks the answer as soon as it arrives, as well as showing it in the window."),
 		)
 		self.cleanMarkdownCheckbox = addCheckBox(
-			# Translators: A check box controlling markdown removal in the answer window.
 			_("Remove &markdown formatting from the displayed and spoken response"),
 			conf["cleanMarkdown"],
-			_(
-				"Models mark up answers with symbols such as asterisks for bold, hash marks for headings "
-				"and bars for tables. This removes them so they are not read out. Code is kept."
-			),
+			_("Removes markdown symbols such as asterisks, hash marks and table borders. Code is kept."),
 		)
 		self.cleanMarkdownOnCopyCheckbox = addCheckBox(
-			# Translators: A check box controlling markdown removal in copied text.
 			_("Remove markdown formatting from the co&pied response as well"),
 			conf["cleanMarkdownOnCopy"],
-			_(
-				"Applies the same clean up to text copied to the clipboard. Leave it off if you paste into "
-				"places that understand markdown, such as chat apps or GitHub, so formatting survives."
-			),
+			_("Applies the same clean up to text copied to the clipboard."),
 		)
 		self.clipboardFallbackCheckbox = addCheckBox(
-			# Translators: A check box allowing clipboard text when nothing is selected.
-			_("Use the clipboard &when no text is selected"),
+			_("Use the clipboard &when no text or image is focused"),
 			conf["useClipboardFallback"],
 			_(
-				"When nothing is selected, send the text on the clipboard instead. Turn off if you would "
-				"rather be told that nothing is selected."
+				"When nothing is selected or no focused image is found, use text or an image on the "
+				"clipboard instead."
 			),
 		)
 		self.speakOnCopyCheckbox = addCheckBox(
-			# Translators: A check box controlling speech during the copy only command.
 			_("Also read the response aloud when copying with control+shift+l"),
 			conf["speakOnCopy"],
 			_("Control+shift+l normally copies the answer silently. Turn this on to hear it as well."),
 		)
 		self.beepCheckbox = addCheckBox(
-			# Translators: A check box controlling progress beeps.
 			_("&Beep while waiting for an answer"),
 			conf["beepWhileWaiting"],
-			_("Plays a short low beep every two seconds while a request is running, so you know it is still working."),
+			_("Plays a short low beep every two seconds while a request is running."),
 		)
 
 	def getSelectedService(self) -> str:
@@ -1736,9 +2137,7 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 		remembered = self._serviceModels.get(serviceId) or {}
 		savedModel = remembered.get("model") or ""
 		self.modelIds = getModelIds(serviceId)
-		if serviceId == "openrouter" and savedModel and savedModel not in self.modelIds:
-			# A model picked from the full list in an earlier session stays
-			# selectable even before the list has been downloaded again.
+		if serviceId in ("openrouter", "antigravity", "chatgpt") and savedModel and savedModel not in self.modelIds:
 			self.modelIds.append(savedModel)
 		self.modelChoice.Set(self.modelIds)
 		if self.modelIds:
@@ -1746,7 +2145,7 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 				self.modelIds.index(savedModel) if savedModel in self.modelIds else 0
 			)
 		self.customModelEdit.SetValue(remembered.get("custom") or "")
-		self.fetchButton.Enable(serviceId == "openrouter")
+		self.fetchButton.Enable(serviceId in ("openrouter", "antigravity", "chatgpt"))
 		self.refreshModelDescription()
 
 	def refreshModelDescription(self):
@@ -1770,41 +2169,46 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 
 	def onFetchModels(self, event):
 		if self._fetching:
-			# Translators: Spoken when the model list is already being downloaded.
 			ui.message(_("Still getting the model list. Please wait."))
 			return
+		serviceId = self.getSelectedService()
+		if serviceId not in ("openrouter", "antigravity", "chatgpt"):
+			return
 		self._fetching = True
-		# Translators: Spoken when the model list download starts.
-		ui.message(_("Getting the model list from OpenRouter."))
-		timeout = self.timeoutEdit.GetValue()
+		ui.message(_("Getting the model list for {service}.").format(service=PROVIDERS[serviceId]["label"]))
+		timeout = min(self.timeoutEdit.GetValue(), 60)
+		agyPath = config.conf[CONFIG_SECTION]["antigravityCliPath"]
+		tokenPath = getChatGptTokenPath()
 
 		def fetch():
 			try:
-				catalog = fetchOpenRouterCatalog(min(timeout, 60))
-				wx.CallAfter(self._onModelsFetched, len(catalog), None)
+				if serviceId == "openrouter":
+					catalog = fetchOpenRouterCatalog(timeout)
+				elif serviceId == "antigravity":
+					catalog = fetchAntigravityCatalog(agyPath, timeout)
+				else:
+					catalog = fetchChatGptCatalog(tokenPath, timeout)
+				wx.CallAfter(self._onModelsFetched, serviceId, len(catalog), None)
 			except AiAssistantError as e:
-				wx.CallAfter(self._onModelsFetched, 0, str(e))
+				wx.CallAfter(self._onModelsFetched, serviceId, 0, str(e))
 			except Exception as e:
-				log.error("AI Assistant: could not load the OpenRouter catalogue", exc_info=True)
-				wx.CallAfter(self._onModelsFetched, 0, str(e))
+				log.error("AI Assistant: could not load the model catalogue", exc_info=True)
+				wx.CallAfter(self._onModelsFetched, serviceId, 0, str(e))
 
 		threading.Thread(target=fetch, name="AiAssistantCatalog", daemon=True).start()
 
-	def _onModelsFetched(self, count: int, error: Optional[str]):
+	def _onModelsFetched(self, serviceId: str, count: int, error: Optional[str]):
 		if not _isAlive(self):
 			return
 		self._fetching = False
 		if error:
 			ui.message(error)
 			return
-		if self.getSelectedService() == "openrouter":
+		if self.getSelectedService() == serviceId:
 			self._rememberShownService()
 			self.refreshModels()
 		ui.message(
-			# Translators: {count} is the number of models downloaded.
-			_("{count} models loaded. They are now in the model list, after the recommended ones.").format(
-				count=count
-			)
+			_("{count} models loaded. They are now in the model list.").format(count=count)
 		)
 
 	def onExplain(self, event):
@@ -1812,7 +2216,6 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 			"{0}\n{1}".format(label.replace("&", "").rstrip(":"), explanation)
 			for label, explanation in self._explanations
 		)
-		# Translators: The title of the window explaining every setting.
 		dialog = TextDialog(self, _("AI Assistant settings explained"), text)
 		try:
 			dialog.ShowModal()
@@ -1823,9 +2226,7 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 		template = self.promptTemplateEdit.GetValue()
 		if template.count("{") != template.count("}"):
 			gui.messageBox(
-				# Translators: Shown when the prompt template has unbalanced braces.
 				_("The prompt template has mismatched braces. Use {text} for the selected text."),
-				# Translators: The title of an error dialog.
 				_("AI Assistant"),
 				wx.OK | wx.ICON_ERROR,
 				self,
@@ -1845,12 +2246,12 @@ class AiAssistantSettingsPanel(settingsDialogs.SettingsPanel):
 		conf["selectedModel"] = chosen.get("model") or ""
 		conf["customModel"] = chosen.get("custom") or ""
 		conf["serviceModels"] = json.dumps(self._serviceModels, sort_keys=True)
+		conf["chatgptAuthMode"] = self._getSelectedChatGptMode()
 		conf["systemPrompt"] = self.systemPromptEdit.GetValue().strip()
 		conf["promptTemplate"] = self.promptTemplateEdit.GetValue().strip()
+		conf["imagePrompt"] = self.imagePromptEdit.GetValue().strip()
 		conf["maxTokens"] = self.maxTokensEdit.GetValue()
 		conf["temperature"] = self.temperatureSlider.GetValue() / 100.0
-		# A negative index means nothing is selected, which would otherwise wrap
-		# round and silently save the highest effort.
 		effortIndex = self.effortChoice.GetSelection()
 		conf["reasoningEffort"] = (
 			EFFORT_LEVELS[effortIndex] if 0 <= effortIndex < len(EFFORT_LEVELS) else "low"
@@ -1881,12 +2282,7 @@ MODE_FOLLOW_UP = "followUp"
 
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
-	"""Wires the gestures, the settings panel and the request thread together.
-
-	Request state is only ever touched on the main thread. Each request gets a
-	token; an answer is delivered only if its token is still the active one, so
-	a cancelled request that finishes later is silently dropped.
-	"""
+	"""Wires the gestures, the settings panel and the request thread together."""
 
 	scriptCategory = SCRIPT_CATEGORY
 
@@ -1917,7 +2313,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		super(GlobalPlugin, self).terminate()
 
 	@scriptHandler.script(
-		# Translators: The description of the command that shows the answer.
 		description=_("Sends the selected text to the AI model and shows the response in a window"),
 		gesture="kb:control+shift+k",
 		category=SCRIPT_CATEGORY,
@@ -1926,7 +2321,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.startRequest(MODE_WINDOW)
 
 	@scriptHandler.script(
-		# Translators: The description of the command that copies the answer.
 		description=_(
 			"Sends the selected text to the AI model and copies the response to the clipboard "
 			"without showing it"
@@ -1938,7 +2332,27 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.startRequest(MODE_COPY)
 
 	@scriptHandler.script(
-		# Translators: The description of the command that asks a typed question.
+		description=_(
+			"Describes the image that has focus anywhere on your computer or in WhatsApp "
+			"and shows the description in a window"
+		),
+		gesture="kb:control+shift+j",
+		category=SCRIPT_CATEGORY,
+	)
+	def script_describeFocusedImage(self, gesture):
+		self.startImageRequest(MODE_WINDOW)
+
+	@scriptHandler.script(
+		description=_(
+			"Describes the image that has focus and copies the description to the clipboard "
+			"without showing it"
+		),
+		category=SCRIPT_CATEGORY,
+	)
+	def script_describeFocusedImageAndCopy(self, gesture):
+		self.startImageRequest(MODE_COPY)
+
+	@scriptHandler.script(
 		description=_(
 			"Asks the AI model a question you type. The selected text, if any, is sent with it"
 		),
@@ -1955,38 +2369,31 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		conversation = self._newConversation()
 		if conversation is None:
 			return
-		# The dialog takes focus, so the selection is read before it opens.
 		wx.CallAfter(self._askQuestion, conversation, text)
 
 	@scriptHandler.script(
-		# Translators: The description of the command that cancels a request.
 		description=_("Cancels the AI request that is in progress"),
 		category=SCRIPT_CATEGORY,
 	)
 	def script_cancelRequest(self, gesture):
 		if self._activeToken is None:
-			# Translators: Spoken when there is nothing to cancel.
 			ui.message(_("No AI request is in progress."))
 			return
 		self._activeToken = None
 		self._beeper.Stop()
-		# Translators: Spoken when a request has been cancelled.
 		ui.message(_("Request cancelled."))
 
 	@scriptHandler.script(
-		# Translators: The description of the command that recopies the last answer.
 		description=_("Copies the most recent AI response to the clipboard again"),
 		category=SCRIPT_CATEGORY,
 	)
 	def script_copyLastResponse(self, gesture):
 		if not self._lastResponse:
-			# Translators: Spoken when no answer has been received yet.
 			ui.message(_("There is no AI response to copy yet."))
 			return
 		copyToClipboard(self._lastResponse)
 
 	@scriptHandler.script(
-		# Translators: The description of the command that opens the settings.
 		description=_("Opens the AI Assistant settings"),
 		category=SCRIPT_CATEGORY,
 	)
@@ -2033,51 +2440,54 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			"beepWhileWaiting": conf["beepWhileWaiting"],
 			"systemPrompt": conf["systemPrompt"],
 			"promptTemplate": conf["promptTemplate"],
+			"imagePrompt": conf["imagePrompt"],
+			"chatgptAuthMode": conf["chatgptAuthMode"],
+			"chatgptTokenPath": getChatGptTokenPath(),
+			"antigravityCliPath": conf["antigravityCliPath"],
+			"codexCliPath": conf["codexCliPath"],
 		}
 
 	def _isBusy(self) -> bool:
 		"""Say so and return ``True`` when a request is already running."""
 		if self._activeToken is not None:
-			# Translators: Spoken when a request is already running.
 			ui.message(_("A request is already in progress. Please wait, or cancel it."))
 			return True
 		return False
 
 	def _reportTooLong(self):
 		ui.message(
-			# Translators: {limit} is the maximum number of characters accepted.
 			_("The selection is too long. Select at most {limit} characters.").format(
 				limit=MAX_INPUT_CHARACTERS
 			)
 		)
 
 	def _newConversation(self) -> Optional[Conversation]:
-		"""Check the service, key and model, and start a conversation with them."""
+		"""Check the service, credentials and model, and start a conversation."""
 		conf = config.conf[CONFIG_SECTION]
 		serviceId = conf["apiService"] if conf["apiService"] in PROVIDERS else "openai"
 		provider = getProvider(serviceId)
-		apiKey = (conf[provider["keyOption"]] or "").strip()
-		if not apiKey:
-			ui.message(
-				# Translators: {service} is the name of the chosen AI service.
-				_("No API key is set for {service}. Add one in the AI Assistant settings.").format(
-					service=provider["label"]
+		apiKey = ""
+		if not isPlanProvider(serviceId):
+			apiKey = (conf[provider["keyOption"]] or "").strip()
+			if not apiKey:
+				ui.message(
+					_("No API key is set for {service}. Add one in the AI Assistant settings.").format(
+						service=provider["label"]
+					)
 				)
-			)
-			return None
+				return None
 		modelId = (conf["customModel"] or "").strip() or conf["selectedModel"]
 		if not modelId:
 			modelId = getModelIds(serviceId)[0]
 		return Conversation(serviceId, findModel(serviceId, modelId), apiKey, self.readSettings())
 
 	def startRequest(self, mode: str):
-		"""Validate everything on the main thread, then hand off to a worker."""
+		"""Validate selected text on the main thread, then hand off to a worker."""
 		if self._isBusy():
 			return
 		conf = config.conf[CONFIG_SECTION]
 		text = self.getInputText(conf["useClipboardFallback"])
 		if not text:
-			# Translators: Spoken when there is nothing to send.
 			ui.message(_("No text selected. Select some text, then try again."))
 			return
 		if len(text) > MAX_INPUT_CHARACTERS:
@@ -2089,15 +2499,42 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		prompt = buildPrompt(conversation.settings["promptTemplate"], text)
 		self._send(conversation, prompt, prompt, mode)
 
+	def startImageRequest(self, mode: str):
+		"""Capture the focused image on the main thread, then describe it in a worker."""
+		if self._isBusy():
+			return
+		conversation = self._newConversation()
+		if conversation is None:
+			return
+		conf = config.conf[CONFIG_SECTION]
+		try:
+			captured = imageCapture.captureFocusedImage(
+				allowClipboardFallback=conf["useClipboardFallback"]
+			)
+		except imageCapture.ImageCaptureError as e:
+			ui.message(str(e))
+			return
+		except Exception as e:
+			log.error("AI Assistant: image capture failed", exc_info=True)
+			ui.message(_("Could not capture the focused image. {error}").format(error=e))
+			return
+
+		prompt = buildImagePrompt(conversation.settings["imagePrompt"], captured.sourceLabel)
+		self._send(
+			conversation,
+			prompt,
+			_("Describe image"),
+			mode,
+			images=[captured.toAttachmentDict()],
+			windowTitle=_("Image description"),
+		)
+
 	def _askQuestion(self, conversation: Conversation, text: Optional[str]):
 		"""Show the question dialog, then send the question."""
 		if text:
-			# Translators: The prompt of the dialog asking for a question about the selection.
 			message = _("Type your question about the selected text:")
 		else:
-			# Translators: The prompt of the dialog when no text is selected.
 			message = _("Nothing is selected. Type your question:")
-		# Translators: The title of the question dialog.
 		dialog = wx.TextEntryDialog(gui.mainFrame, message, _("Ask the AI"))
 		gui.mainFrame.prePopup()
 		try:
@@ -2123,6 +2560,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		question: str,
 		mode: str,
 		window: Optional[ResponseWindow] = None,
+		images: Optional[List[Dict[str, Any]]] = None,
+		windowTitle: Optional[str] = None,
 	) -> bool:
 		"""Start one request in the background. Returns ``False`` if busy."""
 		if self._isBusy():
@@ -2130,16 +2569,25 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._tokenCounter += 1
 		token = self._tokenCounter
 		self._activeToken = token
-		messages = conversation.messages + [{"role": "user", "content": prompt}]
-		ui.message(
-			# Translators: {model} is the identifier of the model being asked.
-			_("Sending to {model}, please wait.").format(model=conversation.modelInfo["id"])
-		)
+		userMsg: Dict[str, Any] = {"role": "user", "content": prompt}
+		if images:
+			userMsg["images"] = images
+		messages = conversation.messages + [userMsg]
+		if images:
+			ui.message(
+				_("Describing image with {model}, please wait.").format(
+					model=conversation.modelInfo["id"]
+				)
+			)
+		else:
+			ui.message(
+				_("Sending to {model}, please wait.").format(model=conversation.modelInfo["id"])
+			)
 		if conversation.settings["beepWhileWaiting"]:
 			self._beeper.Start(BEEP_INTERVAL)
 		threading.Thread(
 			target=self.worker,
-			args=(token, conversation, messages, question, mode, window),
+			args=(token, conversation, messages, question, mode, window, windowTitle),
 			name="AiAssistantRequest",
 			daemon=True,
 		).start()
@@ -2149,10 +2597,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self,
 		token: int,
 		conversation: Conversation,
-		messages: List[Dict[str, str]],
+		messages: List[Dict[str, Any]],
 		question: str,
 		mode: str,
 		window: Optional[ResponseWindow],
+		windowTitle: Optional[str] = None,
 	):
 		"""Run one request off the main thread and post the outcome back."""
 		try:
@@ -2167,14 +2616,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				conversation.settings["systemPrompt"],
 				messages,
 				conversation.settings,
+				isCancelled=lambda: token != self._activeToken,
 			)
-			outcome = (self.presentResult, (conversation, messages, question, result, mode, window))
+			outcome = (
+				self.presentResult,
+				(conversation, messages, question, result, mode, window, windowTitle),
+			)
 		except AiAssistantError as e:
 			log.warning("AI Assistant: {0}".format(e))
 			outcome = (self.presentError, (str(e),))
 		except Exception as e:
 			log.error("AI Assistant: unexpected failure", exc_info=True)
-			# Translators: {error} is a technical error message.
 			outcome = (self.presentError, (_("Something went wrong. {error}").format(error=e),))
 		wx.CallAfter(self._deliver, token, *outcome)
 
@@ -2194,11 +2646,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def presentResult(
 		self,
 		conversation: Conversation,
-		messages: List[Dict[str, str]],
+		messages: List[Dict[str, Any]],
 		question: str,
 		result: str,
 		mode: str,
 		window: Optional[ResponseWindow],
+		windowTitle: Optional[str] = None,
 	):
 		"""Show, speak or copy one answer. Always called on the main thread."""
 		settings = conversation.settings
@@ -2208,23 +2661,22 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		readable = tidyWhitespace(cleanMarkdown(raw)) if settings["cleanMarkdown"] else raw
 		if mode == MODE_FOLLOW_UP:
 			if not _isAlive(window):
-				# Translators: Spoken when an answer arrives after its window was closed.
-				ui.message(_("The answer arrived after its window was closed. Use the copy last response command."))
+				ui.message(
+					_("The answer arrived after its window was closed. Use the copy last response command.")
+				)
 				return
 			window.appendAnswer(question, readable)
 			if settings["readResponse"]:
 				wx.CallLater(150, speech.speakMessage, readable)
 			return
 		if mode == MODE_WINDOW:
+			title = windowTitle or _("AI response")
 			try:
-				# Translators: The title of the window showing the answer.
-				ResponseWindow(conversation, readable, self._followUp, _("AI response"))
+				ResponseWindow(conversation, readable, self._followUp, title)
 			except Exception:
 				log.error("AI Assistant: could not open the response window", exc_info=True)
-				ui.browseableMessage(readable, _("AI response"))
+				ui.browseableMessage(readable, title)
 			if settings["readResponse"]:
-				# Let the window's own focus announcement finish first, so the
-				# answer and the control name are not spoken over each other.
 				wx.CallLater(150, speech.speakMessage, readable)
 			return
 		toCopy = (

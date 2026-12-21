@@ -24,12 +24,13 @@ addon_info = {
 	# Add-on description
 	# Translators: Long description to be shown for this add-on on add-on information from add-ons manager
 	"addon_description": _(
-		"""Send the text you have selected to OpenAI, Anthropic, xAI, Google, Cohere or OpenRouter,
+		"""Send selected text or focused images (anywhere on Windows or inside WhatsApp) to OpenAI,
+ChatGPT plan, Anthropic, xAI, Google Gemini, Google Antigravity plan, Cohere or OpenRouter,
 then have the answer read aloud, shown in a window, or copied straight to the clipboard.
-Supports follow-up questions, custom instructions and prompt templates."""
+Supports follow-up questions, custom instructions, image description and prompt templates."""
 	),
 	# version
-	"addon_version": "27.0.0",
+	"addon_version": "28.0.0",
 	# Author(s)
 	"addon_author": "Emmanuel Asamoah <emmanuelasamoah179@gmail.com>",
 	# URL for the add-on documentation support
@@ -61,7 +62,7 @@ Supports follow-up questions, custom instructions and prompt templates."""
 # pythonSources = [os.path.join("addon", "globalPlugins", "*.py")]
 # For more information on SCons Glob expressions please take a look at:
 # https://scons.org/doc/production/HTML/scons-user/apd.html
-pythonSources = ["addon/globalPlugins/*.py"]
+pythonSources = ["addon/globalPlugins/geniusAssistant/*.py"]
 
 # Files that contain strings for translation. Usually your python sources
 i18nSources = pythonSources + ["buildVars.py"]

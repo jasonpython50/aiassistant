@@ -2,23 +2,26 @@
 
 ## Overview
 
-Genius AI Assistant lets you send the text you have selected to a large language model and get the answer back without leaving whatever you were reading. Select some text, press one keystroke, and either hear the answer, read it in a window, or have it placed on the clipboard ready to paste.
+Genius AI Assistant lets you send selected text or focused images to a large language model and get the answer back without leaving whatever you were reading. Select text or focus an image anywhere on Windows or inside WhatsApp, press one keystroke, and hear the answer, read it in a window with follow-up questions, or copy it to the clipboard.
 
 ## Features
 
-- Support for six AI services:
+- Describe the focused image anywhere on your PC or inside WhatsApp with `Control+Shift+J`, including photos in WhatsApp chat bubbles or media viewers, web images in browse mode, image files in File Explorer, desktop icons, and clipboard images
+- Sign in with subscription plans (no API key needed, fully Terms-of-Service compliant):
+    - **Google Antigravity plan**, using the official unmodified Antigravity CLI (`agy`) over Google's official Agent Client Protocol (ACP) and `agy login` sign-in, unlocking Gemini 4 Neon, Gemini 4 Carbon, Gemini Helium and Gemini 4 Hydrogen vision models
+    - **ChatGPT plan (Plus, Pro, Team, Enterprise)**, using OpenAI's official "Sign in with ChatGPT" OAuth 2.0 + PKCE flow against the Responses API, with automatic support for the official OpenAI Codex CLI (`codex`) when installed
+- Support for six API-key AI services:
     - OpenAI, including GPT-5.6 Sol, Terra and Luna, plus GPT-5.5 and GPT-5.4
     - Anthropic, including Claude Opus 5, Claude Fable 5.1, Claude Sonnet 5 and Claude Haiku 4.5
     - xAI, including Grok 4.6, Grok 4.5 and Grok 4.3
     - Google, including Gemini 3.8 Flash and Gemini 3.1 Pro
     - Cohere, including Command A Plus and Command A
     - OpenRouter, which reaches several hundred models from many companies with a single key, including brand new ones on the day they are released
-- Your own custom instructions, sent with every request
-- Your own prompt template, so one keystroke can always translate, summarise or proofread
+- Your own custom instructions, prompt template, and image description prompt
 - A copy only command that never opens a window
 - A model name field, so you can use a model released after this add-on was built
-- Answers shown in a window you can read with the caret, or spoken, or both
-- Follow-up questions in the answer window, which remember the conversation so far
+- Answers and image descriptions shown in a window you can read with the caret, or spoken, or both
+- Follow-up questions in the answer window, which remember the conversation and described image so far
 - A command to type a question about the selected text
 - Progress beeps while you wait, and a command to cancel a slow request
 - Every setting explains itself when it gets focus
@@ -36,16 +39,20 @@ Genius AI Assistant lets you send the text you have selected to a large language
 | --- | --- |
 | Send the selected text and show the answer in a window | Control+Shift+K |
 | Send the selected text and copy the answer to the clipboard, showing nothing | Control+Shift+L |
+| Describe the focused image anywhere on Windows or inside WhatsApp and show it in a window | Control+Shift+J |
+| Describe the focused image and copy the description to the clipboard, showing nothing | Not assigned |
 | Type a question about the selected text, then show the answer | Not assigned |
 | Cancel the request in progress | Not assigned |
 | Copy the most recent answer to the clipboard again | Not assigned |
 | Open the AI Assistant settings | Not assigned |
 
-The last four commands have no keystroke of their own. Assign one in the NVDA menu, then Preferences, then Input gestures, under the AI Assistant category.
+The unassigned commands have no keystroke of their own. Assign one in the NVDA menu, then Preferences, then Input gestures, under the AI Assistant category.
 
-Inside the answer window, Control+C in the answer copies it, and Escape closes the window from any control. To ask a follow-up question, press Alt+F or Tab to the follow-up field, type the question and press Enter. The model sees the whole conversation so far. The follow-up and its answer are added below the earlier answer, and the caret is placed at the start of the new answer.
+Inside the answer window, Control+C in the answer copies it, and Escape closes the window from any control. To ask a follow-up question, press Alt+F or Tab to the follow-up field, type the question and press Enter. The model sees the whole conversation (including any described image) so far. The follow-up and its answer are added below the earlier answer, and the caret is placed at the start of the new answer.
 
 ## Usage
+
+### Asking about text
 
 1. Select the text you want to ask about.
 2. Press Control+Shift+K. The add-on says which model it is contacting, then opens a window with the answer.
@@ -53,7 +60,17 @@ Inside the answer window, Control+C in the answer copies it, and Escape closes t
 
 To get an answer without a window appearing, press Control+Shift+L instead. The answer goes straight to the clipboard and NVDA reports how many characters were copied, so you can paste it wherever you were typing. This is the quickest way to draft a reply in an email or a chat box.
 
-If nothing is selected, the add-on uses the text on the clipboard instead. Turn that off in settings if you would rather it simply tell you that nothing was selected.
+### Describing focused images (PC & WhatsApp)
+
+1. Move focus to any image on your computer:
+    - An image message bubble or opened photo viewer inside WhatsApp Desktop or WhatsApp Web
+    - A graphic in a web browser (browse mode or focus mode)
+    - An image file in File Explorer or on the Desktop (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.tiff`)
+    - Any visual control or picture in Windows apps, or an image copied to the clipboard when clipboard fallback is enabled
+2. Press **Control+Shift+J**. The add-on captures the image and sends it to your chosen vision model.
+3. Read or listen to the description, and press **Alt+F** if you want to ask follow-up questions about details or text inside the image.
+
+If nothing is selected, the add-on uses the text (or image, for Control+Shift+J) on the clipboard instead. Turn that off in settings if you would rather it simply tell you that nothing was focused.
 
 ## Configuration
 
@@ -69,6 +86,13 @@ Each setting has a short explanation that NVDA reads after the setting's name wh
 - **Custom model name.** Type a model name here to use it instead of the one chosen above. This lets you use a model released after this version of the add-on, without waiting for an update. Leave it empty to use the model list. It applies only to the service it was typed for.
 - **Fetch the full model list from OpenRouter.** Only available when OpenRouter is chosen. Downloads OpenRouter's current catalogue of several hundred models and adds them to the model list, after the recommended ones, in alphabetical order. Each model's description then gives its price, whether it reasons, and how much text it can read. No key is needed, and nothing about you is sent.
 
+### Using subscription plans (Google Antigravity & ChatGPT)
+
+You do not need a developer API key if you already have a Google Antigravity plan or a ChatGPT plan:
+
+- **Google Antigravity plan.** Select **Google Antigravity plan** as your AI service. Install the official [Google Antigravity CLI (`agy`)](https://antigravity.google/docs/getting-started), then click **Sign in to Google Antigravity** in AI Assistant settings. Authentication is handled exclusively by the official `agy login` browser flow and requests run over Google's officially supported Agent Client Protocol (`agy acp`), without extracting or reusing raw OAuth tokens—keeping your account compliant with Google Antigravity's Terms of Service. Use **Refresh available models for this service** to load the exact models enabled on your plan (such as Gemini 4 Neon, Carbon, Helium and Hydrogen).
+- **ChatGPT plan (Plus, Pro, Team, Enterprise).** Select **ChatGPT plan** as your AI service and click **Sign in with ChatGPT** in AI Assistant settings. This uses OpenAI's official "Sign in with ChatGPT" OAuth 2.0 + PKCE flow (`auth.openai.com` with `dynamic_agent_client`) against OpenAI's Responses API (`stream: true`, `store: false`) so usage draws from your ChatGPT plan allowance. If you already use the official OpenAI Codex CLI (`codex login`), **Automatic** mode also supports it directly (or you can select **OpenAI Codex CLI** explicitly).
+
 ### Using OpenRouter
 
 OpenRouter is one account that relays your request to the company that makes the model you choose. It is the easiest way to try a model the day it comes out, because OpenRouter handles the differences between companies, such as which settings each model accepts. Model names take the form company/model, for example `anthropic/claude-opus-5.5` or `google/gemini-3.8-flash`. Choose `openrouter/auto` to let OpenRouter pick a model for each request, or `openrouter/free` to use whichever free model is available. If you get a message about no endpoints matching your data policy, check the privacy settings in your OpenRouter account, which can rule out some providers.
@@ -77,6 +101,7 @@ OpenRouter is one account that relays your request to the company that makes the
 
 - **Custom instructions.** Standing instructions sent with every request, as the system prompt. Use this to fix a persona, a language or a house style. For example: `Answer in British English. Be brief. Never use bullet points.`
 - **Prompt template.** Wraps the text you selected. Write `{text}` where the selected text should go. For example, `Proofread the following and return only the corrected version: {text}` turns Control+Shift+K into a one keystroke proofreader. If you leave out `{text}`, your template is placed above the selected text instead. Leave the field empty to send the selection on its own.
+- **Image description prompt.** Instructions sent with every image captured by Control+Shift+J. Leave empty to use the built-in screen reader description prompt that reads visible text verbatim and describes people, objects, colors and layout.
 
 ### Response settings
 
@@ -130,6 +155,14 @@ You will need a key from each provider you want to use:
 - **Nothing happens.** Check the NVDA log, in the NVDA menu under Tools, for entries beginning "AI Assistant".
 
 ## Changes
+
+### Version 28.0.0
+
+- Added focused image description with `Control+Shift+J` (and an unassigned copy-only image description command). Works anywhere on Windows—including WhatsApp Desktop chat bubbles and photo viewers, web browsers in browse mode, File Explorer image files, desktop icons, and clipboard images—with follow-up questions about the described image inside the response window.
+- Added **Google Antigravity plan** as a ToS-compliant service using the official unmodified Antigravity CLI (`agy login` / `agy logout` / `agy models`) over Google's official Agent Client Protocol (`agy acp`), supporting Gemini 4 Neon, Carbon, Helium and Hydrogen vision models without extracting raw OAuth tokens.
+- Added **ChatGPT plan** as a ToS-compliant service using OpenAI's official "Sign in with ChatGPT" OAuth 2.0 + PKCE dynamic client flow against the Responses API (`stream: true`, `store: false`), with automatic support for the official OpenAI Codex CLI (`codex`) when installed.
+- Added multimodal image attachment support across all vision-capable providers (OpenAI, ChatGPT plan, Anthropic, xAI, Google Gemini, Google Antigravity plan, Cohere, and OpenRouter).
+- Added a customizable **Image description prompt** setting and a **Subscription plan sign-in** section in AI Assistant settings.
 
 ### Version 27.0.0
 
